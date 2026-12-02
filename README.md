@@ -12,6 +12,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/EDCYG66/quick-audio-switcher?style=flat-square&color=0078D4&label=Release)](https://github.com/EDCYG66/quick-audio-switcher/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D4?style=flat-square)](https://github.com/EDCYG66/quick-audio-switcher/releases/latest)
 [![Built With](https://img.shields.io/badge/Built%20With-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584?style=flat-square)](https://github.com/EDCYG66/quick-audio-switcher)
+[![License](https://img.shields.io/github/license/EDCYG66/quick-audio-switcher?style=flat-square&color=blue)](LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/EDCYG66/quick-audio-switcher/total?style=flat-square&color=2EA043)](https://github.com/EDCYG66/quick-audio-switcher/releases)
 
 [📥 下载最新便携版 EXE](https://github.com/EDCYG66/quick-audio-switcher/releases/latest) · [✨ 功能亮点](#-核心亮点) · [🖼️ 全页面截图](#️-全页面界面预览) · [🛠️ 源码编译](#️-从源码编译)
