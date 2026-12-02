@@ -2274,7 +2274,7 @@ impl PanelView {
             self.draw_popup_duration(rt, y, cfg, PopupKind::Volume, b_surface, b_hover, b_border, b_text, b_sub);
             y += 46.0;
 
-            self.draw_setting_button(
+            self.draw_aligned_setting_button(
                 rt,
                 y,
                 "音量浮窗位置",
@@ -2284,8 +2284,6 @@ impl PanelView {
                 b_hover,
                 b_border,
                 b_text,
-                b_accent,
-                false,
             );
             y += VOLUME_SETTINGS_H - 46.0;
 
@@ -2691,6 +2689,51 @@ impl PanelView {
             hotkey.format_display()
         };
         self.draw_setting_button(rt, y, label, &display, target, b_surface, b_hover, b_border, b_text, b_accent, recording);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_aligned_setting_button(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        y: f32,
+        label: &str,
+        display: &str,
+        target: HitTarget,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+    ) {
+        let btn = D2D_RECT_F {
+            left: self.width_dip - 183.0,
+            top: y + 7.0,
+            right: self.width_dip - 71.0,
+            bottom: y + 35.0,
+        };
+        let hovered = self.hover_target == target;
+        self.hitboxes.push(HitBox { rect: btn, target });
+        unsafe {
+            draw_text(
+                rt,
+                label,
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: y,
+                    right: btn.left - 8.0,
+                    bottom: y + 40.0,
+                },
+                b_text,
+            );
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: btn,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            rt.FillRoundedRectangle(&rounded, if hovered { b_hover } else { b_surface });
+            rt.DrawRoundedRectangle(&rounded, b_border, 1.0, None);
+            draw_text(rt, display, &self.font_sub_center, btn, b_text);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
