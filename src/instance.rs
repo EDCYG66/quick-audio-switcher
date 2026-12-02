@@ -4,10 +4,10 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject,
+    CreateMutexW, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW,
@@ -36,9 +36,9 @@ impl Drop for InstanceLock {
 pub fn acquire(panel_class: PCWSTR) -> Result<Instance> {
     unsafe {
         let station = object_name(HANDLE(GetProcessWindowStation()?.0))?;
-        let desktop = object_name(HANDLE(GetThreadDesktop(GetCurrentThreadId())?.0))?;
-        // A session can contain several desktops. FindWindow can only reach our own.
-        let name = HSTRING::from(format!("Local\\QuickAudioSwitcher.v2.{station}/{desktop}"));
+        // Global hotkeys (RegisterHotKey) are shared across the whole window station,
+        // so single-instance locking must be scoped per station rather than per desktop.
+        let name = HSTRING::from(mutex_name(&station));
         let mutex = CreateMutexW(None, false, &name)?;
         let deadline = Instant::now() + Duration::from_secs(4);
 
@@ -91,4 +91,18 @@ unsafe fn object_name(handle: HANDLE) -> Result<String> {
     )?;
     let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
     Ok(String::from_utf16_lossy(&name[..end]))
+}
+
+fn mutex_name(station: &str) -> String {
+    format!("Local\\QuickAudioSwitcher.v2.{station}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mutex_name;
+
+    #[test]
+    fn mutex_is_scoped_by_window_station() {
+        assert_eq!(mutex_name("WinSta0"), "Local\\QuickAudioSwitcher.v2.WinSta0");
+    }
 }

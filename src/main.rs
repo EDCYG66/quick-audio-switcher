@@ -290,7 +290,7 @@ fn main() -> ExitCode {
             Ok(Instance::Primary(lock)) => lock,
             Ok(Instance::ActivatedExisting) => return ExitCode::SUCCESS,
             Ok(Instance::Busy) => {
-                return startup_error("当前桌面中的 QuickAudioSwitcher 没有响应。请退出已有实例后再试。".into());
+                return startup_error("当前会话中已有 QuickAudioSwitcher 正在运行但未响应（或位于其他桌面）。请退出已有实例后再试。".into());
             }
             Err(err) => return startup_error(format!("无法检查已有实例。\n{err}")),
         };
