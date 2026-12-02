@@ -1,5 +1,5 @@
 use crate::audio::{AudioDevice, AudioTab, DeviceKind, VolumeState};
-use crate::config::{is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, PopupKind, ThemeMode};
+use crate::config::{is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, PanelSize, PopupKind, ThemeMode};
 use crate::display;
 use crate::mixer::{MixerRow, ICON_PX};
 use crate::theme::{
@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, E_FAIL, HWND};
+use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F,
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
@@ -34,13 +34,17 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION,
     SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 pub const PANEL_WIDTH_DIP: f32 = 348.0;
+pub const MIN_PANEL_WIDTH_DIP: f32 = 332.0;
+pub const MIN_PANEL_HEIGHT_DIP: f32 = 280.0;
+pub const MIN_FONT_PERCENT: u32 = 85;
+pub const MAX_FONT_PERCENT: u32 = 125;
 const HEADER_H: f32 = 48.0;
 const BANNER_H: f32 = 28.0;
 const ROW_H: f32 = 50.0;
@@ -55,6 +59,7 @@ const MIXER_PADDING: f32 = 8.0;
 pub(crate) const MAX_MIXER_ROWS: usize = 4;
 const SETTINGS_BODY_H: f32 = 350.0;
 const VOLUME_SETTINGS_H: f32 = 86.0;
+const FONT_SETTINGS_H: f32 = 44.0;
 const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
 const PAGE_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 const PAGE_SLIDE_DIP: f32 = 8.0;
@@ -93,6 +98,8 @@ pub enum HitTarget {
     AutoDownloadUpdates,
     CheckForUpdates,
     DownloadUpdate,
+    InstallUpdate,
+    FontSize(bool),
     OpenUpdateFolder,
     OpenProject,
     OpenReleases,
@@ -261,6 +268,11 @@ pub struct PanelView {
     wallpaper_background: Option<D2D1_COLOR_F>,
     eye_outline: ID2D1PathGeometry,
     anchor_monitor: HMONITOR,
+    dwrite: IDWriteFactory,
+    width_dip: f32,
+    panel_size: Option<PanelSize>,
+    resize_origin: Option<POINT>,
+    settings_scroll: f32,
     font_tab: IDWriteTextFormat,
     font_title: IDWriteTextFormat,
     font_title_bold: IDWriteTextFormat,
@@ -317,7 +329,7 @@ fn exp_smooth(cur: &mut f32, target: f32, speed: f32, dt: f32, eps: f32) -> bool
 }
 
 impl PanelView {
-    pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
+    pub fn new(hwnd: HWND, cfg: &AppConfig) -> windows::core::Result<Self> {
         unsafe {
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -332,11 +344,12 @@ impl PanelView {
             let eye_outline = create_eye_outline(&d2d_factory)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let family = ui_font_family(&dwrite);
+            let font_scale = cfg.font_percent.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT) as f32 / 100.0;
 
             let font_tab = make_font(
                 &dwrite,
                 family,
-                12.5,
+                12.5 * font_scale,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
@@ -344,7 +357,7 @@ impl PanelView {
             let font_title = make_font(
                 &dwrite,
                 family,
-                13.0,
+                13.0 * font_scale,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
@@ -352,7 +365,7 @@ impl PanelView {
             let font_title_bold = make_font(
                 &dwrite,
                 family,
-                13.0,
+                13.0 * font_scale,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
@@ -360,7 +373,7 @@ impl PanelView {
             let font_sub = make_font(
                 &dwrite,
                 family,
-                11.0,
+                11.0 * font_scale,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
@@ -368,7 +381,7 @@ impl PanelView {
             let font_sub_center = make_font(
                 &dwrite,
                 family,
-                11.5,
+                11.5 * font_scale,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 true,
@@ -376,7 +389,7 @@ impl PanelView {
             let font_pct = make_font(
                 &dwrite,
                 family,
-                12.0,
+                12.0 * font_scale,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
@@ -393,6 +406,11 @@ impl PanelView {
                 wallpaper_background: None,
                 eye_outline,
                 anchor_monitor: HMONITOR::default(),
+                dwrite,
+                width_dip: PANEL_WIDTH_DIP,
+                panel_size: cfg.panel_size,
+                resize_origin: None,
+                settings_scroll: 0.0,
                 font_tab,
                 font_title,
                 font_title_bold,
@@ -443,6 +461,50 @@ impl PanelView {
 
     pub fn anchor_on_pointer_display(&mut self) {
         self.anchor_monitor = display::monitor_at_pointer();
+        self.resize_origin = None;
+    }
+
+    pub fn set_font_percent(&mut self, percent: u32) -> windows::core::Result<()> {
+        let scale = percent.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT) as f32 / 100.0;
+        let family = ui_font_family(&self.dwrite);
+        let regular = DWRITE_FONT_WEIGHT_NORMAL;
+        let bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+        let leading = DWRITE_TEXT_ALIGNMENT_LEADING;
+        let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+        let [tab, title, title_bold, sub, sub_center, pct] = [
+            make_font(&self.dwrite, family, 12.5 * scale, bold, center, true)?,
+            make_font(&self.dwrite, family, 13.0 * scale, regular, leading, true)?,
+            make_font(&self.dwrite, family, 13.0 * scale, bold, leading, true)?,
+            make_font(&self.dwrite, family, 11.0 * scale, regular, leading, true)?,
+            make_font(&self.dwrite, family, 11.5 * scale, regular, center, true)?,
+            make_font(&self.dwrite, family, 12.0 * scale, regular, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?,
+        ];
+        (self.font_tab, self.font_title, self.font_title_bold, self.font_sub, self.font_sub_center, self.font_pct)
+            = (tab, title, title_bold, sub, sub_center, pct);
+        Ok(())
+    }
+
+    pub fn set_settings_page(&mut self, page: SettingsPage) {
+        if self.settings_page != page {
+            self.settings_page = page;
+            self.settings_scroll = 0.0;
+        }
+    }
+
+    fn settings_height(&self) -> f32 {
+        HEADER_H + match self.settings_page {
+            SettingsPage::General => SETTINGS_BODY_H + VOLUME_SETTINGS_H + FONT_SETTINGS_H,
+            SettingsPage::Hotkeys => SETTINGS_BODY_H,
+            SettingsPage::Updates => 254.0,
+            SettingsPage::About => 195.0,
+        }
+    }
+
+    pub fn scroll_settings(&mut self, delta: f32) {
+        let maximum = (self.settings_height() - self.current_height_dip).max(0.0);
+        self.settings_scroll = (self.settings_scroll + delta).clamp(0.0, maximum);
+        self.material_menu_open = false;
+        self.hover_target = HitTarget::None;
     }
 
     pub fn is_mic_live_active(&self) -> bool {
@@ -669,7 +731,7 @@ impl PanelView {
     }
 
     pub fn update_mixer_level(&mut self, id: &str, x: f32) -> f32 {
-        let level = MixerLayout::volume_from_x(PANEL_WIDTH_DIP, x);
+        let level = MixerLayout::volume_from_x(self.width_dip, x);
         if let Some(row) = self.mixer_rows.iter_mut().find(|row| row.id == id) {
             row.level = level;
         }
@@ -684,49 +746,78 @@ impl PanelView {
 
     fn compute_height_dip(&self, device_count: usize) -> f32 {
         if self.show_settings {
-            return HEADER_H + match self.settings_page {
-                SettingsPage::General => SETTINGS_BODY_H + VOLUME_SETTINGS_H,
-                SettingsPage::Hotkeys => SETTINGS_BODY_H,
-                SettingsPage::Updates => 254.0,
-                SettingsPage::About => 195.0,
-            };
+            return self.settings_height();
         }
         self.device_height_dip(device_count.clamp(1, self.visible_device_rows)) + self.mixer_height_dip()
     }
 
     pub fn compute_layout(&mut self, device_count: usize) -> WindowLayout {
-        self.visible_device_rows = MAX_VISIBLE_ROWS;
-        if self.mixer_visible() {
-            let (work, dpi) = display::work_area(self.hwnd, self.anchor_monitor);
-            let available = (work.bottom - work.top) as f32 * 96.0 / dpi - 24.0;
-            while self.visible_device_rows > 1
-                && self.device_height_dip(device_count.clamp(1, self.visible_device_rows))
-                    + MIXER_HEADER_H + MIXER_PADDING + MIXER_ROW_H > available
-            {
-                self.visible_device_rows -= 1;
-            }
-            let base = self.device_height_dip(device_count.clamp(1, self.visible_device_rows));
-            self.mixer_visible_rows = (((available - base - MIXER_HEADER_H - MIXER_PADDING) / MIXER_ROW_H) as usize)
-                .clamp(1, MAX_MIXER_ROWS);
-            self.mixer_scroll = self.mixer_scroll.min(self.mixer_rows.len().saturating_sub(self.mixer_visible_rows));
-        }
-        self.clamp_scroll(device_count);
-        self.current_height_dip = self.compute_height_dip(device_count);
+        let (work, dpi) = display::work_area(self.hwnd, self.anchor_monitor);
+        let available_height = (work.bottom - work.top) as f32 * 96.0 / dpi;
+        self.width_dip = self.panel_size.map_or(PANEL_WIDTH_DIP, |size| {
+            (size.width as f32).max(MIN_PANEL_WIDTH_DIP)
+        }).min(((work.right - work.left) as f32 * 96.0 / dpi).max(MIN_PANEL_WIDTH_DIP));
+        let height = self.panel_size.map(|size| (size.height as f32).max(MIN_PANEL_HEIGHT_DIP).min(available_height));
+        self.fit_rows(device_count, height.unwrap_or(available_height - 24.0));
+        self.current_height_dip = height.unwrap_or_else(|| self.compute_height_dip(device_count).min(available_height));
+        self.settings_scroll = self.settings_scroll.min((self.settings_height() - self.current_height_dip).max(0.0));
         if self.page_transition.is_none() {
             self.displayed_height_dip = self.current_height_dip;
         }
         self.layout_for_height(self.displayed_height_dip)
     }
 
+    fn fit_rows(&mut self, device_count: usize, available: f32) {
+        self.visible_device_rows = MAX_VISIBLE_ROWS;
+        let reserved = if self.mixer_visible() { MixerLayout::height(1, 1) } else { 0.0 };
+        while self.visible_device_rows > 1
+            && self.device_height_dip(device_count.clamp(1, self.visible_device_rows)) + reserved > available
+        {
+            self.visible_device_rows -= 1;
+        }
+        if self.mixer_visible() {
+            let base = self.device_height_dip(device_count.clamp(1, self.visible_device_rows));
+            self.mixer_visible_rows = (((available - base - MIXER_HEADER_H - MIXER_PADDING) / MIXER_ROW_H) as usize)
+                .clamp(1, MAX_MIXER_ROWS);
+            self.mixer_scroll = self.mixer_scroll.min(self.mixer_rows.len().saturating_sub(self.mixer_visible_rows));
+        }
+        self.clamp_scroll(device_count);
+    }
+
+    pub fn resize_from_window(&mut self, rect: RECT, device_count: usize) -> PanelSize {
+        let dpi = self.dpi();
+        let to_dip = |px: i32| px as f32 * 96.0 / dpi;
+        let width = to_dip(rect.right - rect.left);
+        let height = to_dip(rect.bottom - rect.top);
+        let size = PanelSize { width: width.round() as u32, height: height.round() as u32 };
+        self.panel_size = Some(size);
+        self.resize_origin = Some(POINT { x: rect.left, y: rect.top });
+        self.anchor_monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        self.width_dip = width;
+        self.current_height_dip = height;
+        self.displayed_height_dip = height;
+        self.page_transition = None;
+        self.fit_rows(device_count, height);
+        self.settings_scroll = self.settings_scroll.min((self.settings_height() - height).max(0.0));
+        self.sync_rt_size(WindowLayout {
+            x: rect.left, y: rect.top, w_px: rect.right - rect.left, h_px: rect.bottom - rect.top, dpi,
+        });
+        size
+    }
+
     fn layout_for_height(&self, height: f32) -> WindowLayout {
         let (work, dpi) = display::work_area(self.hwnd, self.anchor_monitor);
         let scale = dpi / 96.0;
-        let w_px = (PANEL_WIDTH_DIP * scale).round() as i32;
+        let w_px = (self.width_dip * scale).round() as i32;
         let h_px = (height * scale).round() as i32;
 
         let margin = (12.0 * scale).round() as i32;
-        let x = work.right - w_px - margin;
-        let y = work.bottom - h_px - margin;
+        let origin = self.resize_origin.unwrap_or(POINT {
+            x: work.right - w_px - margin,
+            y: work.bottom - h_px - margin,
+        });
+        let x = origin.x.clamp(work.left, (work.right - w_px).max(work.left));
+        let y = origin.y.clamp(work.top, (work.bottom - h_px).max(work.top));
 
         WindowLayout {
             x,
@@ -920,7 +1011,7 @@ impl PanelView {
         self.clamp_scroll(visible.len());
         let dpi = self.dpi();
         let scale = dpi / 96.0;
-        let w_px = (PANEL_WIDTH_DIP * scale).round() as u32;
+        let w_px = (self.width_dip * scale).round() as u32;
         let h_px = (self.displayed_height_dip * scale).round() as u32;
 
         unsafe {
@@ -949,7 +1040,7 @@ impl PanelView {
             );
             rt.DrawLine(
                 D2D_POINT_2F { x: 0.0, y: HEADER_H },
-                D2D_POINT_2F { x: PANEL_WIDTH_DIP, y: HEADER_H },
+                D2D_POINT_2F { x: self.width_dip, y: HEADER_H },
                 &brushes.divider,
                 1.0,
                 None,
@@ -974,7 +1065,7 @@ impl PanelView {
         let clip = D2D_RECT_F {
             left: 0.0,
             top: HEADER_H,
-            right: PANEL_WIDTH_DIP,
+            right: self.width_dip,
             bottom: self.displayed_height_dip,
         };
         let identity = Matrix3x2 { M11: 1.0, M22: 1.0, ..Default::default() };
@@ -1002,16 +1093,27 @@ impl PanelView {
                     opacity: progress,
                     ..Default::default()
                 }, layer);
-                rt.SetTransform(&Matrix3x2 { M32: offset, ..identity });
                 true
             } else {
                 false
             };
 
+            if self.show_settings { offset -= self.settings_scroll; }
+            rt.SetTransform(&Matrix3x2 { M32: offset, ..identity });
             self.draw_page(rt, visible, volume, cfg, brushes);
+            rt.SetTransform(&identity);
             if blending {
-                rt.SetTransform(&identity);
                 rt.PopLayer();
+            }
+            if self.show_settings {
+                let overflow = self.settings_height() - self.displayed_height_dip;
+                if overflow > 0.0 {
+                    let viewport = self.displayed_height_dip - HEADER_H;
+                    let thumb = (viewport * viewport / (viewport + overflow)).max(18.0);
+                    let y = HEADER_H + self.settings_scroll.min(overflow) / overflow * (viewport - thumb);
+                    let rect = D2D_RECT_F { left: self.width_dip - 9.0, top: y, right: self.width_dip - 6.0, bottom: y + thumb };
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 1.5, radiusY: 1.5 }, &brushes.sub);
+                }
             }
             rt.PopAxisAlignedClip();
         }
@@ -1127,9 +1229,9 @@ impl PanelView {
 
             if self.show_settings {
                 let home = D2D_RECT_F {
-                    left: PANEL_WIDTH_DIP - 114.0,
+                    left: self.width_dip - 114.0,
                     top: 9.0,
-                    right: PANEL_WIDTH_DIP - 84.0,
+                    right: self.width_dip - 84.0,
                     bottom: 39.0,
                 };
                 self.hitboxes.push(HitBox { rect: home, target: HitTarget::BtnHome });
@@ -1144,15 +1246,15 @@ impl PanelView {
 
             // Right icon buttons for hidden devices and settings.
             let btn_eye = D2D_RECT_F {
-                left: PANEL_WIDTH_DIP - 78.0,
+                left: self.width_dip - 78.0,
                 top: 9.0,
-                right: PANEL_WIDTH_DIP - 48.0,
+                right: self.width_dip - 48.0,
                 bottom: 39.0,
             };
             let btn_gear = D2D_RECT_F {
-                left: PANEL_WIDTH_DIP - 42.0,
+                left: self.width_dip - 42.0,
                 top: 9.0,
-                right: PANEL_WIDTH_DIP - 12.0,
+                right: self.width_dip - 12.0,
                 bottom: 39.0,
             };
 
@@ -1266,7 +1368,7 @@ impl PanelView {
                     D2D_RECT_F {
                         left: 12.0,
                         top: y + 2.0,
-                        right: PANEL_WIDTH_DIP - 12.0,
+                        right: self.width_dip - 12.0,
                         bottom: y + BANNER_H,
                     },
                     b_accent,
@@ -1288,7 +1390,7 @@ impl PanelView {
                     D2D_RECT_F {
                         left: 16.0,
                         top: y,
-                        right: PANEL_WIDTH_DIP - 16.0,
+                        right: self.width_dip - 16.0,
                         bottom: y + ROW_H,
                     },
                     b_sub,
@@ -1305,7 +1407,7 @@ impl PanelView {
                 let row_rect = D2D_RECT_F {
                     left: 10.0,
                     top: row_y,
-                    right: PANEL_WIDTH_DIP - 10.0,
+                    right: self.width_dip - 10.0,
                     bottom: row_y + ROW_H,
                 };
                 let is_hovered = self.hover_target == HitTarget::DeviceRow(dev.id.clone());
@@ -1328,7 +1430,7 @@ impl PanelView {
                 let active_rect = D2D_RECT_F {
                     left: 10.0,
                     top: ay,
-                    right: PANEL_WIDTH_DIP - 10.0,
+                    right: self.width_dip - 10.0,
                     bottom: ay + ROW_H,
                 };
                 let active_hovered = devices[self.scroll_offset..slice_end]
@@ -1372,7 +1474,7 @@ impl PanelView {
                 let row_rect = D2D_RECT_F {
                     left: 10.0,
                     top: y,
-                    right: PANEL_WIDTH_DIP - 10.0,
+                    right: self.width_dip - 10.0,
                     bottom: y + ROW_H,
                 };
                 let is_hidden = cfg.is_hidden(&dev.id);
@@ -1517,9 +1619,9 @@ impl PanelView {
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: PANEL_WIDTH_DIP - 5.0,
+                            left: self.width_dip - 5.0,
                             top: thumb_y,
-                            right: PANEL_WIDTH_DIP - 2.0,
+                            right: self.width_dip - 2.0,
                             bottom: thumb_y + thumb_h,
                         },
                         radiusX: 1.5,
@@ -1552,7 +1654,7 @@ impl PanelView {
             rt.DrawLine(
                 D2D_POINT_2F { x: 0.0, y: top },
                 D2D_POINT_2F {
-                    x: PANEL_WIDTH_DIP,
+                    x: self.width_dip,
                     y: top,
                 },
                 b_divider,
@@ -1599,7 +1701,7 @@ impl PanelView {
 
             // Slider track + hit area
             let s_left = 54.0;
-            let s_right = PANEL_WIDTH_DIP - 92.0;
+            let s_right = self.width_dip - 92.0;
             self.slider_rect = D2D_RECT_F {
                 left: s_left,
                 top: cy - 14.0,
@@ -1686,24 +1788,24 @@ impl PanelView {
                 D2D_RECT_F {
                     left: s_right + 4.0,
                     top: top,
-                    right: PANEL_WIDTH_DIP - 52.0,
+                    right: self.width_dip - 52.0,
                     bottom,
                 },
                 b_text,
             );
-            let button = D2D_RECT_F { left: 304.0, top: cy - 15.0, right: 334.0, bottom: cy + 15.0 };
+            let button = D2D_RECT_F { left: self.width_dip - 44.0, top: cy - 15.0, right: self.width_dip - 14.0, bottom: cy + 15.0 };
             self.hitboxes.push(HitBox { rect: button, target: HitTarget::ToggleMixer });
             if self.hover_target == HitTarget::ToggleMixer || self.mixer_open {
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, radiusX: 6.0, radiusY: 6.0 }, b_hover);
             }
-            draw_chevron(rt, 319.0, cy, self.mixer_open, b_text);
+            draw_chevron(rt, self.width_dip - 29.0, cy, self.mixer_open, b_text);
         }
     }
 
     fn draw_mixer(&mut self, rt: &ID2D1RenderTarget, brushes: &PanelBrushes) {
         let layout = MixerLayout {
             top: self.current_height_dip - self.mixer_height_dip(),
-            width: PANEL_WIDTH_DIP,
+            width: self.width_dip,
             rows: &self.mixer_rows,
             scroll: self.mixer_scroll,
             visible: self.mixer_visible_rows,
@@ -1731,7 +1833,7 @@ impl PanelView {
             rt.DrawLine(
                 D2D_POINT_2F { x: 0.0, y: top },
                 D2D_POINT_2F {
-                    x: PANEL_WIDTH_DIP,
+                    x: self.width_dip,
                     y: top,
                 },
                 b_divider,
@@ -1794,7 +1896,7 @@ impl PanelView {
 
             // Center: 28-segment crisp Win11 real-time peak meter + Peak-Hold capsule
             let m_left = 54.0;
-            let m_right = PANEL_WIDTH_DIP - 52.0;
+            let m_right = self.width_dip - 52.0;
             let total_w = m_right - m_left;
             const SEGMENTS: usize = 28;
             let gap = 2.6;
@@ -1870,7 +1972,7 @@ impl PanelView {
                 D2D_RECT_F {
                     left: m_right + 4.0,
                     top: top,
-                    right: PANEL_WIDTH_DIP - 14.0,
+                    right: self.width_dip - 14.0,
                     bottom: self.current_height_dip,
                 },
                 if volume.muted { b_sub } else { b_text },
@@ -1929,7 +2031,7 @@ impl PanelView {
             let seg_box = D2D_RECT_F {
                 left: 120.0,
                 top: y + 3.0,
-                right: PANEL_WIDTH_DIP - 14.0,
+                right: self.width_dip - 14.0,
                 bottom: y + 33.0,
             };
             rt.FillRoundedRectangle(
@@ -2019,7 +2121,7 @@ impl PanelView {
             rt.DrawLine(
                 D2D_POINT_2F { x: 14.0, y },
                 D2D_POINT_2F {
-                    x: PANEL_WIDTH_DIP - 14.0,
+                    x: self.width_dip - 14.0,
                     y,
                 },
                 b_divider,
@@ -2125,6 +2227,17 @@ impl PanelView {
             );
             y += VOLUME_SETTINGS_H - 46.0;
 
+            draw_text(rt, "字体大小", &self.font_title, D2D_RECT_F {
+                left: 18.0, top: y, right: 156.0, bottom: y + 40.0,
+            }, b_text);
+            let font_percent = cfg.font_percent.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT);
+            let text = format!("{font_percent}%");
+            self.draw_stepper(rt, y, &text, [
+                (font_percent > MIN_FONT_PERCENT, HitTarget::FontSize(false)),
+                (font_percent < MAX_FONT_PERCENT, HitTarget::FontSize(true)),
+            ], b_surface, b_hover, b_border, b_text, b_sub);
+            y += FONT_SETTINGS_H;
+
             self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
             self.draw_material_picker(rt, cfg.background_material, b_surface, b_hover, b_border, b_text, b_accent);
         }
@@ -2143,17 +2256,26 @@ impl PanelView {
         text: &ID2D1SolidColorBrush,
         sub: &ID2D1SolidColorBrush,
     ) {
-        let rect = D2D_RECT_F { left: 165.0, top: y + 7.0, right: 277.0, bottom: y + 35.0 };
+        let duration = cfg.popup_hold_ms(kind);
+        self.draw_stepper(rt, y, &format!("{:.1} 秒", f64::from(duration) / 1000.0), [
+            (PopupKind::step(duration, false) != duration, HitTarget::PopupDuration(kind, false)),
+            (PopupKind::step(duration, true) != duration, HitTarget::PopupDuration(kind, true)),
+        ], surface, hover, border, text, sub);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stepper(&mut self, rt: &ID2D1RenderTarget, y: f32, value: &str, buttons: [(bool, HitTarget); 2],
+        surface: &ID2D1SolidColorBrush, hover: &ID2D1SolidColorBrush, border: &ID2D1SolidColorBrush,
+        text: &ID2D1SolidColorBrush, sub: &ID2D1SolidColorBrush,
+    ) {
+        let rect = D2D_RECT_F { left: self.width_dip - 183.0, top: y + 7.0, right: self.width_dip - 71.0, bottom: y + 35.0 };
         self.hitboxes.push(HitBox { rect, target: HitTarget::None });
         let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 };
-        let duration = cfg.popup_hold_ms(kind);
         unsafe {
             rt.FillRoundedRectangle(&rounded, surface);
             rt.DrawRoundedRectangle(&rounded, border, 1.0, None);
-            for (increase, left, symbol) in [(false, rect.left, "−"), (true, rect.right - 27.0, "+")] {
+            for ((enabled, target), (left, symbol)) in buttons.into_iter().zip([(rect.left, "−"), (rect.right - 27.0, "+")]) {
                 let button = D2D_RECT_F { left, right: left + 27.0, ..rect };
-                let target = HitTarget::PopupDuration(kind, increase);
-                let enabled = PopupKind::step(duration, increase) != duration;
                 if enabled {
                     if self.hover_target == target {
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, ..rounded }, hover);
@@ -2162,7 +2284,7 @@ impl PanelView {
                 }
                 draw_text(rt, symbol, &self.font_tab, button, if enabled { text } else { sub });
             }
-            draw_text(rt, &format!("{:.1} 秒", f64::from(duration) / 1000.0), &self.font_sub_center,
+            draw_text(rt, value, &self.font_sub_center,
                 D2D_RECT_F { left: rect.left + 27.0, right: rect.right - 27.0, ..rect }, text);
         }
     }
@@ -2184,7 +2306,7 @@ impl PanelView {
             rt.DrawLine(
                 D2D_POINT_2F { x: 14.0, y },
                 D2D_POINT_2F {
-                    x: PANEL_WIDTH_DIP - 14.0,
+                    x: self.width_dip - 14.0,
                     y,
                 },
                 b_divider,
@@ -2209,16 +2331,16 @@ impl PanelView {
                 D2D_RECT_F {
                     left: 14.0,
                     top: y,
-                    right: PANEL_WIDTH_DIP - 94.0,
+                    right: self.width_dip - 94.0,
                     bottom: y + 32.0,
                 },
                 hint_brush,
             );
 
             let exit_rect = D2D_RECT_F {
-                left: PANEL_WIDTH_DIP - 88.0,
+                left: self.width_dip - 88.0,
                 top: y + 2.0,
-                right: PANEL_WIDTH_DIP - 14.0,
+                right: self.width_dip - 14.0,
                 bottom: y + 30.0,
             };
             self.hitboxes.push(HitBox {
@@ -2252,8 +2374,9 @@ impl PanelView {
     }
 
     fn draw_project_settings(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, b: &PanelBrushes) {
+        let right = self.width_dip - 18.0;
         let text = |label: &str, y, font, brush| {
-            draw_text(rt, label, font, D2D_RECT_F { left: 18.0, top: y, right: PANEL_WIDTH_DIP - 18.0, bottom: y + 25.0 }, brush);
+            draw_text(rt, label, font, D2D_RECT_F { left: 18.0, top: y, right, bottom: y + 25.0 }, brush);
         };
         if self.settings_page == SettingsPage::About {
             text("QuickAudioSwitcher", HEADER_H + 12.0, &self.font_title_bold, &b.text);
@@ -2272,10 +2395,12 @@ impl PanelView {
         text(&format!("当前版本 {}", updater::VERSION), HEADER_H + 104.0, &self.font_sub, &b.sub);
         text(&self.update_status.text(), HEADER_H + 128.0, &self.font_title, &b.text);
 
-        if !self.update_status.busy() {
+        if self.update_status.install_package().is_some() {
+            self.draw_project_button(rt, b, HEADER_H + 159.0, "安装更新", "安装并重启", HitTarget::InstallUpdate);
+        } else if !self.update_status.busy() {
             self.draw_project_button(rt, b, HEADER_H + 159.0, "手动检查", "检查更新", HitTarget::CheckForUpdates);
         }
-        let (label, button, target) = if matches!(self.update_status, UpdateStatus::Downloaded(_, _)) {
+        let (label, button, target) = if self.update_status.install_package().is_some() {
             ("本机更新包", "打开下载目录", HitTarget::OpenUpdateFolder)
         } else if self.update_status.can_download() {
             ("新版本", "下载更新包", HitTarget::DownloadUpdate)
@@ -2303,7 +2428,7 @@ impl PanelView {
     ) {
         let button = D2D_RECT_F {
             left: 120.0, top: MATERIAL_ROW_Y + 3.0,
-            right: PANEL_WIDTH_DIP - 14.0, bottom: MATERIAL_ROW_Y + 33.0,
+            right: self.width_dip - 14.0, bottom: MATERIAL_ROW_Y + 33.0,
         };
         if !self.supports_materials {
             draw_text(rt, "背景材质", &self.font_title, D2D_RECT_F {
@@ -2384,7 +2509,7 @@ impl PanelView {
             let row = D2D_RECT_F {
                 left: 10.0,
                 top: y,
-                right: PANEL_WIDTH_DIP - 10.0,
+                right: self.width_dip - 10.0,
                 bottom: y + 42.0,
             };
             if self.hover_target == target {
@@ -2527,16 +2652,16 @@ impl PanelView {
                 D2D_RECT_F {
                     left: 18.0,
                     top: y,
-                    right: PANEL_WIDTH_DIP - 148.0,
+                    right: self.width_dip - 148.0,
                     bottom: y + 36.0,
                 },
                 b_text,
             );
 
             let btn = D2D_RECT_F {
-                left: PANEL_WIDTH_DIP - 146.0,
+                left: self.width_dip - 146.0,
                 top: y + 3.0,
-                right: PANEL_WIDTH_DIP - 14.0,
+                right: self.width_dip - 14.0,
                 bottom: y + 33.0,
             };
             let hovered = self.hover_target == target;

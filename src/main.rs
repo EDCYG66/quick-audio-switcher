@@ -5,6 +5,7 @@ mod config;
 mod display;
 mod frame_clock;
 mod instance;
+mod install;
 mod media;
 mod mixer;
 mod osd;
@@ -25,7 +26,10 @@ use frame_clock::{FrameClock, WM_APP_FRAME};
 use instance::{Instance, WM_APP_SHOW_PANEL};
 use mixer::SessionMixer;
 use media::{MediaController, TrackDirection};
-use panel::{apply_window_layout, HitTarget, PanelView, SettingsPage, WindowLayout};
+use panel::{
+    apply_window_layout, HitTarget, PanelView, SettingsPage, WindowLayout, MAX_FONT_PERCENT,
+    MIN_FONT_PERCENT, MIN_PANEL_HEIGHT_DIP, MIN_PANEL_WIDTH_DIP,
+};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -35,10 +39,10 @@ use tray::{
     CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_SYNC_COMM, TRAY_PIN_TIMER, WM_APP_TRAY,
 };
 use windows::core::{w, Error, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, RedrawWindow, UpdateWindow, PAINTSTRUCT, RDW_FRAME,
+    BeginPaint, EndPaint, InvalidateRect, RedrawWindow, UpdateWindow, HMONITOR, PAINTSTRUCT, RDW_FRAME,
     RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -53,7 +57,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect,
     IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_SETFOREGROUND, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
@@ -62,7 +66,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    MINMAXINFO, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCHITTEST, WM_SIZE,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 const PANEL_CLASS: PCWSTR = w!("QuickAudioSwitcherPanelWnd");
@@ -84,6 +90,7 @@ struct AppState {
     config: AppConfig,
     panel: PanelView,
     updater: updater::Updater,
+    resize_start: Option<RECT>,
     mixer: SessionMixer,
     mixer_drag: Option<MixerDrag>,
     tray: TrayIcon,
@@ -265,6 +272,12 @@ fn run_actions(hwnd: HWND, actions: UiActions) {
 }
 
 fn main() -> ExitCode {
+    if let Some(result) = install::helper() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => startup_error(message.into()),
+        };
+    }
     unsafe {
         display::init_dpi_awareness();
 
@@ -320,7 +333,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         PANEL_CLASS,
         w!("QuickAudioSwitcher"),
-        WS_POPUP,
+        WS_POPUP | WS_THICKFRAME,
         0,
         0,
         348,
@@ -338,7 +351,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
 
     let config = AppConfig::load();
     let audio = AudioManager::new(hwnd)?;
-    let panel = PanelView::new(hwnd)?;
+    let panel = PanelView::new(hwnd, &config)?;
     let _theme_watcher = theme::ThemeWatcher::new(hwnd).ok();
     let tooltip = format_tooltip(&audio);
     let tray = TrayIcon::new(hwnd, &tooltip, config.pin_tray_icon);
@@ -352,6 +365,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
             config,
             panel,
             updater: updater::Updater::default(),
+            resize_start: None,
             mixer: SessionMixer::default(),
             mixer_drag: None,
             tray,
@@ -367,6 +381,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
     if with_app(|app| app.config.auto_check_updates) == Some(true) {
         let _ = SetTimer(hwnd, UPDATE_TIMER, 1500, None);
     }
+    install::report_started();
 
     // Pure event-driven message loop: sleeps at 0.0% CPU when idle
     let mut msg = MSG::default();
@@ -501,11 +516,11 @@ impl AppState {
     }
 
     fn compute_panel_layout(&mut self) -> WindowLayout {
-        let count = self
-            .panel
-            .visible_devices(self.audio.devices_for(self.panel.active_tab), &self.config)
-            .len();
-        self.panel.compute_layout(count)
+        self.panel.compute_layout(self.panel_device_count())
+    }
+
+    fn panel_device_count(&self) -> usize {
+        self.panel.visible_devices(self.audio.devices_for(self.panel.active_tab), &self.config).len()
     }
 
     fn refresh_tray(&mut self) {
@@ -751,7 +766,7 @@ impl AppState {
             HitTarget::BtnSettings => {
                 self.collapse_mixer();
                 self.panel.show_settings = !self.panel.show_settings;
-                self.panel.settings_page = SettingsPage::General;
+                self.panel.set_settings_page(SettingsPage::General);
                 self.sync_mic_monitor(true);
                 actions.resize = Some((self.compute_panel_layout(), false));
                 actions.start_anim = true;
@@ -868,7 +883,7 @@ impl AppState {
                 actions.open_taskbar_settings = true;
             }
             HitTarget::SettingsPage(page) => {
-                self.panel.settings_page = page;
+                self.panel.set_settings_page(page);
                 actions.resize = Some((self.compute_panel_layout(), false));
                 actions.start_anim = true;
                 actions.repaint = true;
@@ -899,8 +914,20 @@ impl AppState {
             HitTarget::DownloadUpdate => {
                 actions.repaint_now = self.updater.download(self.hwnd, &mut self.panel.update_status);
             }
+            HitTarget::InstallUpdate => {
+                actions.repaint_now = self.updater.install(self.hwnd, &mut self.panel.update_status);
+            }
+            HitTarget::FontSize(increase) => {
+                let old = self.config.font_percent.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT);
+                let next = if increase { old + 5 } else { old - 5 }.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT);
+                if self.panel.set_font_percent(next).is_ok() {
+                    self.config.font_percent = next;
+                    self.config.save();
+                    actions.repaint_now = true;
+                }
+            }
             HitTarget::OpenUpdateFolder => {
-                if let updater::Status::Downloaded(_, path) = &self.panel.update_status {
+                if let Some((_, path)) = self.panel.update_status.install_package() {
                     actions.open_location = path.parent().map(|directory| HSTRING::from(directory.as_os_str()));
                 }
             }
@@ -974,6 +1001,10 @@ impl AppState {
         }
 
         if self.panel.show_settings {
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                self.panel.scroll_settings(if vk == VK_UP.0 as u32 { -44.0 } else { 44.0 });
+                actions.repaint_now = true;
+            }
             return actions;
         }
 
@@ -1103,6 +1134,64 @@ unsafe extern "system" fn panel_wnd_proc(
     }
 
     match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCHITTEST => {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let (x, y) = lparam_xy(lparam);
+            let border = (7.0 * display::window_dpi(hwnd) / 96.0).ceil();
+            let horizontal = if x < rect.left as f32 + border { -1 }
+                else if x >= rect.right as f32 - border { 1 } else { 0 };
+            let vertical = if y < rect.top as f32 + border { -1 }
+                else if y >= rect.bottom as f32 - border { 1 } else { 0 };
+            LRESULT(match (horizontal, vertical) {
+                (-1, -1) => HTTOPLEFT, (1, -1) => HTTOPRIGHT,
+                (-1, 1) => HTBOTTOMLEFT, (1, 1) => HTBOTTOMRIGHT,
+                (-1, _) => HTLEFT, (1, _) => HTRIGHT,
+                (_, -1) => HTTOP, (_, 1) => HTBOTTOM, _ => HTCLIENT,
+            } as isize)
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam.0 as *mut MINMAXINFO);
+            let (work, dpi) = display::work_area(hwnd, HMONITOR::default());
+            let scale = dpi / 96.0;
+            info.ptMaxTrackSize.x = (work.right - work.left).max(1);
+            info.ptMaxTrackSize.y = (work.bottom - work.top).max(1);
+            info.ptMinTrackSize.x = ((MIN_PANEL_WIDTH_DIP * scale).ceil() as i32).min(info.ptMaxTrackSize.x);
+            info.ptMinTrackSize.y = ((MIN_PANEL_HEIGHT_DIP * scale).ceil() as i32).min(info.ptMaxTrackSize.y);
+            LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE => {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                with_app(|app| app.resize_start = Some(rect));
+            }
+            LRESULT(0)
+        }
+        WM_SIZE | WM_EXITSIZEMOVE => {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let changed = with_app(|app| {
+                    let start = if msg == WM_EXITSIZEMOVE { app.resize_start.take() } else { app.resize_start };
+                    let Some(start) = start else { return false; };
+                    if start == rect && app.config.panel_size.is_none() && msg == WM_EXITSIZEMOVE {
+                        return false;
+                    }
+                    let size = app.panel.resize_from_window(rect, app.panel_device_count());
+                    if msg == WM_EXITSIZEMOVE && app.config.panel_size != Some(size) {
+                        app.config.panel_size = Some(size);
+                        app.config.save();
+                    }
+                    true
+                });
+                if changed == Some(true) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == UPDATE_TIMER => {
             let _ = KillTimer(hwnd, UPDATE_TIMER);
             if let Some(repaint) = with_app(|app| {
@@ -1116,6 +1205,10 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         updater::WM_UPDATE_READY => {
             let changed = with_app(|app| app.updater.finish(hwnd, &mut app.panel.update_status, app.config.auto_download_updates));
+            if with_app(|app| matches!(app.panel.update_status, updater::Status::InstallReady)) == Some(true) {
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
             if changed == Some(true) && panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
             LRESULT(0)
         }
@@ -1410,6 +1503,14 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            if with_app(|app| app.resize_start.is_some()) == Some(true) {
+                let rect = &*(lparam.0 as *const RECT);
+                apply_window_layout(hwnd, WindowLayout {
+                    x: rect.left, y: rect.top, w_px: rect.right - rect.left,
+                    h_px: rect.bottom - rect.top, dpi: display::window_dpi(hwnd),
+                }, false);
+                return LRESULT(0);
+            }
             if let Some(a) = with_app(|app| UiActions {
                 resize: Some((app.compute_panel_layout(), false)),
                 repaint: true,
@@ -1567,8 +1668,12 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let actions = with_app(|app| {
-                if app.panel.show_settings || app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || delta == 0 {
+                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || delta == 0 {
                     return UiActions::default();
+                }
+                if app.panel.show_settings {
+                    app.panel.scroll_settings(-f32::from(delta) * 44.0 / 120.0);
+                    return UiActions { repaint_now: true, ..Default::default() };
                 }
                 if matches!(app.panel.hover_target, HitTarget::MixerArea | HitTarget::MixerSlider(_) | HitTarget::MixerScroll(_)) {
                     return UiActions { repaint: app.panel.scroll_mixer(delta < 0), ..Default::default() };

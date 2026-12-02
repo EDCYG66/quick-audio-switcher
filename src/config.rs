@@ -240,6 +240,8 @@ pub struct AppConfig {
     pub show_volume_osd: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    pub panel_size: Option<PanelSize>,
+    pub font_percent: u32,
     device_osd_hold_ms: u32,
     volume_osd_hold_ms: u32,
     pub volume_osd_position: Option<VolumeOsdPosition>,
@@ -266,6 +268,8 @@ impl Default for AppConfig {
             show_volume_osd: true,
             auto_check_updates: false,
             auto_download_updates: false,
+            panel_size: None,
+            font_percent: 100,
             device_osd_hold_ms: PopupKind::Device.default_hold_ms(),
             volume_osd_hold_ms: PopupKind::Volume.default_hold_ms(),
             volume_osd_position: None,
@@ -284,6 +288,12 @@ impl Default for AppConfig {
             hidden_devices: HashSet::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelSize {
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

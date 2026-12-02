@@ -27,8 +27,8 @@ type UpdateResult<T> = Result<T, &'static str>;
 #[derive(Clone)]
 pub struct Update {
     pub tag: String,
-    size: usize,
-    sha256: String,
+    pub(crate) size: usize,
+    pub(crate) sha256: String,
 }
 
 #[derive(Default)]
@@ -40,6 +40,9 @@ pub enum Status {
     Available(Update),
     Downloading(Update),
     Downloaded(Update, PathBuf),
+    PreparingInstall,
+    InstallReady,
+    InstallFailed(Update, PathBuf, &'static str),
     CheckFailed(&'static str),
     DownloadFailed(Update, &'static str),
 }
@@ -53,6 +56,9 @@ impl Status {
             Self::Available(update) => format!("发现新版本 {}", update.tag),
             Self::Downloading(update) => format!("正在下载 {}…", update.tag),
             Self::Downloaded(update, _) => format!("{} 已下载并通过 SHA-256 校验", update.tag),
+            Self::PreparingInstall => "正在校验并准备安装…".into(),
+            Self::InstallReady => "正在重启以安装更新…".into(),
+            Self::InstallFailed(_, _, reason) => (*reason).into(),
             Self::CheckFailed(message) | Self::DownloadFailed(_, message) => (*message).into(),
         }
     }
@@ -62,13 +68,21 @@ impl Status {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading(_))
+        matches!(self, Self::Checking | Self::Downloading(_) | Self::PreparingInstall | Self::InstallReady)
+    }
+
+    pub fn install_package(&self) -> Option<(&Update, &Path)> {
+        match self {
+            Self::Downloaded(update, path) | Self::InstallFailed(update, path, _) => Some((update, path)),
+            _ => None,
+        }
     }
 }
 
 enum ResultMessage {
     Checked(UpdateResult<Option<Update>>),
     Downloaded(UpdateResult<PathBuf>),
+    Prepared(Update, PathBuf, UpdateResult<()>),
 }
 
 #[derive(Default)]
@@ -120,6 +134,8 @@ impl Updater {
         let Some(result) = self.receiver.as_ref().and_then(|receiver| receiver.try_recv().ok()) else { return false; };
         self.receiver = None;
         *status = match result {
+            ResultMessage::Prepared(_, _, Ok(())) => Status::InstallReady,
+            ResultMessage::Prepared(update, path, Err(reason)) => Status::InstallFailed(update, path, reason),
             ResultMessage::Checked(Ok(Some(update))) => Status::Available(update),
             ResultMessage::Checked(Ok(None)) => Status::Current,
             ResultMessage::Checked(Err(message)) => Status::CheckFailed(message),
@@ -134,6 +150,21 @@ impl Updater {
         if auto_download && matches!(status, Status::Available(_)) {
             self.download(hwnd, status);
         }
+        true
+    }
+
+    pub fn install(&mut self, hwnd: HWND, status: &mut Status) -> bool {
+        let Some((update, path)) = status.install_package() else { return false; };
+        let job_update = update.clone();
+        let job_path = path.to_owned();
+        if self.start(hwnd, move || {
+            let result = crate::install::prepare(&job_update, &job_path);
+            ResultMessage::Prepared(job_update, job_path, result)
+        }) {
+            *status = Status::PreparingInstall;
+            return true;
+        }
+        *status = Status::InstallFailed(update.clone(), path.to_owned(), "无法启动安装任务");
         true
     }
 }
@@ -153,7 +184,7 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
+pub(crate) fn version(value: &str) -> Option<[u32; 3]> {
     let mut fields = value.strip_prefix('v').unwrap_or(value).split('.');
     let mut version = [0; 3];
     for number in &mut version {
@@ -212,7 +243,7 @@ fn download_release(update: &Update) -> UpdateResult<PathBuf> {
     Ok(destination)
 }
 
-fn valid_asset(update: &Update, bytes: &[u8]) -> bool {
+pub(crate) fn valid_asset(update: &Update, bytes: &[u8]) -> bool {
     bytes.len() == update.size && sha256(bytes).is_some_and(|hash| hash == update.sha256)
 }
 
