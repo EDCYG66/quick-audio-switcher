@@ -14,8 +14,11 @@
 [![Built With](https://img.shields.io/badge/Built%20With-Rust%20%2B%20Win32%20%2F%20Direct2D-DEA584?style=flat-square)](https://github.com/EDCYG66/quick-audio-switcher)
 [![License](https://img.shields.io/github/license/EDCYG66/quick-audio-switcher?style=flat-square&color=blue)](LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/EDCYG66/quick-audio-switcher/total?style=flat-square&color=2EA043)](https://github.com/EDCYG66/quick-audio-switcher/releases)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1C1C1E?style=flat-square&logo=linux&logoColor=white)](https://linux.do/)
 
-[📥 下载最新便携版 EXE](https://github.com/EDCYG66/quick-audio-switcher/releases/latest) · [✨ 功能亮点](#-核心亮点) · [🖼️ 全页面截图](#️-全页面界面预览) · [🛠️ 源码编译](#️-从源码编译)
+[📥 下载最新便携版 EXE](https://github.com/EDCYG66/quick-audio-switcher/releases/latest) · [✨ 功能亮点](#-核心亮点) · [🖼️ 全页面截图](#️-全页面界面预览) · [🛠️ 源码编译](#️-从源码编译) · [🔗 LINUX DO 社区](https://linux.do/)
+
+> 本项目完整开源并链接认可 **[LINUX DO](https://linux.do/)** 社区 — 真诚、友善、团结、专业，共建你我引以为荣之社区。
 
 <br />
 
