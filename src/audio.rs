@@ -530,6 +530,7 @@ impl AudioManager {
     }
 
     pub fn adjust_playback_volume(&mut self, delta: f32) {
+        self.playback_endpoint = self.default_volume_endpoint(eRender);
         self.refresh_playback_volume();
         if self.playback_volume.available {
             self.set_playback_volume(self.playback_volume.level + delta);
@@ -568,18 +569,18 @@ impl AudioManager {
         ok
     }
 
-    /// Cycle to the next visible (non-hidden) playback device. Returns the newly active device if switched.
-    pub fn cycle_next_playback(
+    /// Cycle to the next visible device in the requested direction.
+    pub fn cycle_next_device(
         &mut self,
+        tab: AudioTab,
         hidden_ids: &std::collections::HashSet<String>,
         sync_communications: bool,
     ) -> Option<AudioDevice> {
         self.refresh();
-        let visible: Vec<AudioDevice> = self
-            .playback_devices
+        let visible: Vec<&AudioDevice> = self
+            .devices_for(tab)
             .iter()
             .filter(|d| !hidden_ids.contains(&d.id))
-            .cloned()
             .collect();
         if visible.is_empty() {
             return None;
@@ -588,7 +589,7 @@ impl AudioManager {
             Some(idx) => (idx + 1) % visible.len(),
             None => 0,
         };
-        let target = visible[next_idx].clone();
+        let target = (*visible[next_idx]).clone();
         if self.set_default_device(&target.id, sync_communications) {
             Some(target)
         } else {

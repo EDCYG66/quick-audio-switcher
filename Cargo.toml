@@ -1,6 +1,6 @@
 [package]
 name = "quick-audio-switcher"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Ultra-lightweight Win11-style audio playback and capture device quick switcher"
 repository = "https://github.com/EDCYG66/quick-audio-switcher"
@@ -47,6 +47,7 @@ features = [
     "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

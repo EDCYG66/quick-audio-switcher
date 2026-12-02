@@ -10,6 +10,7 @@ mod media;
 mod mixer;
 mod osd;
 mod panel;
+mod raw_hotkeys;
 mod theme;
 mod tray;
 mod tray_pin;
@@ -63,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_SETFOREGROUND, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
@@ -79,6 +80,8 @@ const FRAME_FALLBACK_TIMER: usize = 7004;
 const BACKDROP_REFRESH_TIMER: usize = 7005;
 const MIXER_REFRESH_TIMER: usize = 7006;
 const UPDATE_TIMER: usize = 7007;
+const FULLSCREEN_HOTKEY_TIMER: usize = 7008;
+const FULLSCREEN_CHECK_MS: u32 = 250;
 const MIXER_REFRESH_MS: u32 = 600;
 const BACKDROP_REFRESH_MS: u32 = 40;
 const BACKDROP_FINAL_REFRESH_MS: u32 = 110;
@@ -87,6 +90,7 @@ const MAX_PAINT_RETRIES: u8 = 3;
 struct AppState {
     hwnd: HWND,
     audio: AudioManager,
+    raw_hotkeys: raw_hotkeys::RawHotkeys,
     config: AppConfig,
     panel: PanelView,
     updater: updater::Updater,
@@ -352,17 +356,18 @@ unsafe fn run_app() -> windows::core::Result<()> {
 
     let config = AppConfig::load();
     let audio = AudioManager::new(hwnd)?;
-    let panel = PanelView::new(hwnd, &config)?;
+    let mut panel = PanelView::new(hwnd, &config)?;
     let _theme_watcher = theme::ThemeWatcher::new(hwnd).ok();
     let tooltip = format_tooltip(&audio);
     let tray = TrayIcon::new(hwnd, &tooltip, config.pin_tray_icon);
 
-    register_hotkeys(hwnd, &config, None);
+    register_hotkeys(hwnd, &config, &mut panel, None);
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
             hwnd,
             audio,
+            raw_hotkeys: raw_hotkeys::RawHotkeys::default(),
             config,
             panel,
             updater: updater::Updater::default(),
@@ -382,6 +387,10 @@ unsafe fn run_app() -> windows::core::Result<()> {
     });
     if with_app(|app| app.config.auto_check_updates) == Some(true) {
         let _ = SetTimer(hwnd, UPDATE_TIMER, 1500, None);
+    }
+    if with_app(|app| app.config.fullscreen_hotkeys) == Some(true) {
+        let _ = SetTimer(hwnd, FULLSCREEN_HOTKEY_TIMER, FULLSCREEN_CHECK_MS, None);
+        with_app(AppState::update_fullscreen_hotkeys);
     }
     install::report_started();
 
@@ -416,10 +425,14 @@ fn format_tooltip(audio: &AudioManager) -> String {
     format!("QuickAudioSwitcher\n{} ({})", name, vol)
 }
 
-fn register_hotkeys(hwnd: HWND, cfg: &AppConfig, already_registered: Option<HotkeyAction>) {
+fn register_hotkeys(hwnd: HWND, cfg: &AppConfig, panel: &mut PanelView, already_registered: Option<HotkeyAction>) {
+    panel.unregistered_hotkeys.clear();
     for action in HotkeyAction::ALL {
-        if already_registered != Some(action) {
-            let _ = register_hotkey(hwnd, action, cfg.hotkey(action));
+        if already_registered != Some(action)
+            && !(panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action))
+            && register_hotkey(hwnd, action, cfg.hotkey(action)).is_err()
+        {
+            panel.unregistered_hotkeys.push(action);
         }
     }
 }
@@ -443,7 +456,7 @@ impl AppState {
         self.panel.hotkey_preview = None;
         let was_recording = self.panel.recording_hotkey.take().is_some();
         if was_recording {
-            register_hotkeys(self.hwnd, &self.config, None);
+            register_hotkeys(self.hwnd, &self.config, &mut self.panel, None);
         }
         was_recording
     }
@@ -468,7 +481,8 @@ impl AppState {
             self.panel.hotkey_error = Some("此组合键已分配给本工具的其他操作");
             return;
         }
-        if register_hotkey(self.hwnd, action, spec).is_err() {
+        let uses_raw_input = self.panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action);
+        if !uses_raw_input && register_hotkey(self.hwnd, action, spec).is_err() {
             self.panel.hotkey_error = Some("此组合键被占用或无法注册，请换一个");
             return;
         }
@@ -477,7 +491,65 @@ impl AppState {
         self.panel.recording_hotkey = None;
         self.panel.hotkey_error = None;
         self.panel.hotkey_preview = None;
-        register_hotkeys(self.hwnd, &self.config, Some(action));
+        self.raw_hotkeys = raw_hotkeys::RawHotkeys::default();
+        register_hotkeys(self.hwnd, &self.config, &mut self.panel, Some(action));
+    }
+
+    fn toggle_fullscreen_hotkeys(&mut self) {
+        let enabled = !self.config.fullscreen_hotkeys;
+        if enabled && unsafe { SetTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER, FULLSCREEN_CHECK_MS, None) } == 0 {
+            self.panel.hotkey_error = Some("无法启动全屏检测");
+            return;
+        }
+        if !enabled {
+            unsafe { let _ = KillTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER); }
+        }
+        self.config.fullscreen_hotkeys = enabled;
+        self.config.save();
+        self.update_fullscreen_hotkeys();
+    }
+
+    fn update_fullscreen_hotkeys(&mut self) -> bool {
+        if self.panel.recording_hotkey.is_some() {
+            return false;
+        }
+        let active = self.config.fullscreen_hotkeys && display::foreground_is_fullscreen();
+        if active == self.panel.fullscreen_hotkeys_active {
+            return std::mem::take(&mut self.panel.hotkey_registration_failed);
+        }
+        if active && raw_hotkeys::register(self.hwnd, true).is_err() {
+            return !std::mem::replace(&mut self.panel.hotkey_registration_failed, true);
+        }
+        if !active { let _ = raw_hotkeys::register(self.hwnd, false); }
+
+        self.panel.fullscreen_hotkeys_active = active;
+        self.panel.hotkey_registration_failed = false;
+        self.raw_hotkeys = raw_hotkeys::RawHotkeys::default();
+        self.panel.unregistered_hotkeys.retain(|action| !HotkeyAction::AUDIO_SHORTCUTS.contains(action));
+        for action in HotkeyAction::AUDIO_SHORTCUTS {
+            if active {
+                unsafe { let _ = UnregisterHotKey(self.hwnd, action as i32); }
+            } else if register_hotkey(self.hwnd, action, self.config.hotkey(action)).is_err() {
+                self.panel.unregistered_hotkeys.push(action);
+            }
+        }
+        true
+    }
+
+    fn dispatch_hotkey(&mut self, action: HotkeyAction) -> UiActions {
+        if self.panel.recording_hotkey.is_some() {
+            return UiActions::default();
+        }
+        match action {
+            HotkeyAction::Cycle => return self.prepare_cycle_next(AudioTab::Playback),
+            HotkeyAction::CycleCapture => return self.prepare_cycle_next(AudioTab::Capture),
+            HotkeyAction::Panel => return self.prepare_toggle_panel(),
+            HotkeyAction::VolumeUp => return self.adjust_volume_hotkey(VOLUME_HOTKEY_STEP),
+            HotkeyAction::VolumeDown => return self.adjust_volume_hotkey(-VOLUME_HOTKEY_STEP),
+            HotkeyAction::PreviousTrack => self.media.skip(TrackDirection::Previous),
+            HotkeyAction::NextTrack => self.media.skip(TrackDirection::Next),
+        }
+        UiActions::default()
     }
 
     fn adjust_system_volume(&mut self, delta: f32) -> UiActions {
@@ -654,7 +726,7 @@ impl AppState {
         }
     }
 
-    fn prepare_cycle_next(&mut self) -> UiActions {
+    fn prepare_cycle_next(&mut self, tab: AudioTab) -> UiActions {
         let release_capture = self.finish_drags();
         let mut actions = UiActions {
             release_capture,
@@ -664,19 +736,22 @@ impl AppState {
         let sync = self.config.sync_communications;
         if let Some(dev) = self
             .audio
-            .cycle_next_playback(&self.config.hidden_devices, sync)
+            .cycle_next_device(tab, &self.config.hidden_devices, sync)
         {
             self.refresh_tray();
             if self.config.show_osd {
                 let name = if dev.subtitle.trim().is_empty() { dev.name } else { dev.subtitle };
                 actions.osd = Some((
-                    osd::Notice::Device { name, kind: dev.kind, hold_ms: self.config.popup_hold_ms(PopupKind::Device) },
+                    osd::Notice::Device { name, kind: dev.kind, tab, hold_ms: self.config.popup_hold_ms(PopupKind::Device) },
                     self.config.theme_mode,
                     self.config.background_material,
                 ));
             }
             let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
             if visible {
+                if tab == AudioTab::Capture {
+                    self.sync_mic_monitor(true);
+                }
                 actions.resize = Some((self.compute_panel_layout(), false));
                 actions.start_anim = true;
                 actions.repaint = true;
@@ -943,6 +1018,10 @@ impl AppState {
                 actions.focus_panel = self.panel.recording_hotkey.is_some();
                 actions.repaint_now = true;
             }
+            HitTarget::ToggleFullscreenHotkeys => {
+                self.toggle_fullscreen_hotkeys();
+                actions.repaint_now = true;
+            }
             HitTarget::SettingExitApp => {
                 actions.stop_anim = true;
                 actions.destroy_window = true;
@@ -1197,6 +1276,12 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == FULLSCREEN_HOTKEY_TIMER => {
+            if with_app(AppState::update_fullscreen_hotkeys) == Some(true) && panel_is_open(hwnd) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == UPDATE_TIMER => {
             let _ = KillTimer(hwnd, UPDATE_TIMER);
             if let Some(repaint) = with_app(|app| {
@@ -1382,7 +1467,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             let actions = match event {
                 WM_LBUTTONUP => with_app(|app| app.prepare_toggle_panel()),
-                WM_MBUTTONUP => with_app(|app| app.prepare_cycle_next()),
+                WM_MBUTTONUP => with_app(|app| app.prepare_cycle_next(AudioTab::Playback)),
                 WM_RBUTTONUP => with_app(|app| {
                     let mut a = app.prepare_hide_panel();
                     app.audio.refresh();
@@ -1412,7 +1497,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let cmd = (wparam.0 & 0xFFFF) as usize;
             let actions = with_app(|app| match cmd {
                 CMD_OPEN_PANEL => app.prepare_open_panel(),
-                CMD_CYCLE_NEXT => app.prepare_cycle_next(),
+                CMD_CYCLE_NEXT => app.prepare_cycle_next(AudioTab::Playback),
                 CMD_CYCLE_THEME => {
                     let next = app.config.theme_mode.next();
                     app.config.theme_mode = next;
@@ -1468,24 +1553,30 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_HOTKEY => {
             let id = wparam.0 as i32;
             let actions = with_app(|app| {
-                if app.panel.recording_hotkey.is_some() {
-                    return UiActions::default();
+                let action = HotkeyAction::ALL.into_iter().find(|&action| action as i32 == id)?;
+                if app.panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action) {
+                    return None;
                 }
-                match HotkeyAction::ALL.into_iter().find(|&action| action as i32 == id) {
-                    Some(HotkeyAction::Cycle) => return app.prepare_cycle_next(),
-                    Some(HotkeyAction::Panel) => return app.prepare_toggle_panel(),
-                    Some(HotkeyAction::VolumeUp) => return app.adjust_volume_hotkey(VOLUME_HOTKEY_STEP),
-                    Some(HotkeyAction::VolumeDown) => return app.adjust_volume_hotkey(-VOLUME_HOTKEY_STEP),
-                    Some(HotkeyAction::PreviousTrack) => app.media.skip(TrackDirection::Previous),
-                    Some(HotkeyAction::NextTrack) => app.media.skip(TrackDirection::Next),
-                    None => {}
-                }
-                UiActions::default()
-            });
+                Some(app.dispatch_hotkey(action))
+            }).flatten();
             if let Some(a) = actions {
                 run_actions(hwnd, a);
             }
             LRESULT(0)
+        }
+        WM_INPUT => {
+            let actions = with_app(|app| {
+                if !app.panel.fullscreen_hotkeys_active {
+                    return None;
+                }
+                let action = app.raw_hotkeys.action(lparam, &app.config)?;
+                Some(app.dispatch_hotkey(action))
+            }).flatten();
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if let Some(actions) = actions {
+                run_actions(hwnd, actions);
+            }
+            result
         }
         WM_APP_AUDIO_CHANGED => {
             let visible = IsWindowVisible(hwnd).as_bool();
@@ -1790,6 +1881,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let _ = KillTimer(hwnd, BACKDROP_REFRESH_TIMER);
             let _ = KillTimer(hwnd, MIXER_REFRESH_TIMER);
             let _ = KillTimer(hwnd, UPDATE_TIMER);
+            let _ = KillTimer(hwnd, FULLSCREEN_HOTKEY_TIMER);
             unregister_hotkeys(hwnd);
             with_app(|app| {
                 app.finish_drags();

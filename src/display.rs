@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 use windows::core::{s, w, HRESULT};
 use windows::Win32::Foundation::{BOOL, FARPROC, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
     HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -14,7 +15,9 @@ use windows::Win32::UI::HiDpi::{
     PROCESS_DPI_AWARENESS, PROCESS_PER_MONITOR_DPI_AWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetProcessDPIAware, SystemParametersInfoW, SPI_GETWORKAREA,
+    GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetProcessDPIAware,
+    SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, WS_CAPTION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
@@ -110,6 +113,63 @@ pub fn monitor_at_pointer() -> HMONITOR {
         } else {
             MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)
         }
+    }
+}
+
+pub fn foreground_is_fullscreen() -> bool {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() || window == GetDesktopWindow() || window == GetShellWindow()
+            || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool()
+        {
+            return false;
+        }
+        let mut owner = 0;
+        if GetWindowThreadProcessId(window, Some(&mut owner)) == 0 || owner == std::process::id() {
+            return false;
+        }
+        // A maximized window with a title bar is still windowed, including with an auto-hidden taskbar.
+        if IsZoomed(window).as_bool() && GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let mut bounds = RECT::default();
+        if DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut bounds as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32).is_err()
+            && GetWindowRect(window, &mut bounds).is_err()
+        {
+            return false;
+        }
+        fills_monitor(bounds, info.rcMonitor)
+    }
+}
+
+fn fills_monitor(window: RECT, monitor: RECT) -> bool {
+    const EDGE_TOLERANCE: u32 = 2;
+    window.left.abs_diff(monitor.left) <= EDGE_TOLERANCE
+        && window.top.abs_diff(monitor.top) <= EDGE_TOLERANCE
+        && window.right.abs_diff(monitor.right) <= EDGE_TOLERANCE
+        && window.bottom.abs_diff(monitor.bottom) <= EDGE_TOLERANCE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_monitor_bounds_instead_of_the_taskbar_work_area() {
+        let secondary = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        assert!(fills_monitor(secondary, secondary));
+        assert!(fills_monitor(RECT { bottom: 999, ..secondary }, secondary));
+        assert!(!fills_monitor(RECT { bottom: 952, ..secondary }, secondary));
+        assert!(!fills_monitor(RECT { right: 1920, ..secondary }, secondary));
     }
 }
 

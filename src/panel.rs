@@ -58,6 +58,7 @@ const MIXER_ROW_H: f32 = 42.0;
 const MIXER_PADDING: f32 = 8.0;
 pub(crate) const MAX_MIXER_ROWS: usize = 4;
 const SETTINGS_BODY_H: f32 = 350.0;
+const HOTKEY_ROW_H: f32 = 44.0;
 const VOLUME_SETTINGS_H: f32 = 86.0;
 const FONT_SETTINGS_H: f32 = 44.0;
 const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
@@ -104,6 +105,7 @@ pub enum HitTarget {
     OpenProject,
     OpenReleases,
     SettingHotkey(HotkeyAction),
+    ToggleFullscreenHotkeys,
     SettingExitApp,
 }
 
@@ -289,6 +291,9 @@ pub struct PanelView {
     pub material_menu_open: bool,
     pub recording_hotkey: Option<HotkeyAction>,
     pub hotkey_error: Option<&'static str>,
+    pub fullscreen_hotkeys_active: bool,
+    pub hotkey_registration_failed: bool,
+    pub unregistered_hotkeys: Vec<HotkeyAction>,
     pub hotkey_preview: Option<HotkeySpec>,
     pub scroll_offset: usize,
     pub selected_index: Option<usize>,
@@ -426,6 +431,9 @@ impl PanelView {
                 material_menu_open: false,
                 recording_hotkey: None,
                 hotkey_error: None,
+                fullscreen_hotkeys_active: false,
+                hotkey_registration_failed: false,
+                unregistered_hotkeys: Vec::new(),
                 hotkey_preview: None,
                 scroll_offset: 0,
                 selected_index: None,
@@ -494,7 +502,7 @@ impl PanelView {
     fn settings_height(&self) -> f32 {
         HEADER_H + match self.settings_page {
             SettingsPage::General => SETTINGS_BODY_H + VOLUME_SETTINGS_H + FONT_SETTINGS_H,
-            SettingsPage::Hotkeys => SETTINGS_BODY_H,
+            SettingsPage::Hotkeys => SETTINGS_BODY_H + 64.0 + HOTKEY_ROW_H,
             SettingsPage::Updates => 254.0,
             SettingsPage::About => 195.0,
         }
@@ -2000,14 +2008,24 @@ impl PanelView {
         if self.settings_page == SettingsPage::Hotkeys {
             let mut y = HEADER_H + 10.0;
             for action in HotkeyAction::ALL {
+                let label = if self.unregistered_hotkeys.contains(&action) {
+                    format!("{}（注册失败）", action.label())
+                } else {
+                    action.label().to_owned()
+                };
                 self.draw_hotkey_row(
-                    rt, y, action.label(), &cfg.hotkey(action),
+                    rt, y, &label, &cfg.hotkey(action),
                     self.recording_hotkey == Some(action), HitTarget::SettingHotkey(action),
                     b_surface, b_hover, b_border, b_text, b_accent,
                 );
-                y += 44.0;
+                y += HOTKEY_ROW_H;
             }
-            self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
+            self.draw_toggle_row(rt, theme, y, "全屏自动兼容", "以防止在全屏时快捷键失效，",
+                f32::from(cfg.fullscreen_hotkeys), HitTarget::ToggleFullscreenHotkeys, b_hover, b_text, b_sub);
+            draw_text(rt, "退出全屏后，直接切到原来的音频路由", &self.font_sub,
+                D2D_RECT_F { left: 18.0, right: self.width_dip - 18.0, top: y + 39.0, bottom: y + 57.0 },
+                b_sub);
+            self.draw_settings_footer(rt, y + 64.0, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
             return;
         }
 
@@ -2319,6 +2337,8 @@ impl PanelView {
                 (error, b_danger)
             } else if self.recording_hotkey.is_some() {
                 ("组合键或 F1–F24 · 退格清除 · Esc 取消", b_accent)
+            } else if self.settings_page == SettingsPage::Hotkeys && self.hotkey_registration_failed {
+                ("兼容模式启动失败，当前使用系统快捷键", b_danger)
             } else if self.settings_page == SettingsPage::Hotkeys {
                 ("点击右侧按钮录制组合键", b_sub)
             } else {

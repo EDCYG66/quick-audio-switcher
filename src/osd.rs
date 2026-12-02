@@ -1,4 +1,4 @@
-use crate::audio::DeviceKind;
+use crate::audio::{AudioTab, DeviceKind};
 use crate::config::{BackgroundMaterial, ThemeMode, VolumeOsdPosition};
 use crate::display;
 use crate::frame_clock::{FrameClock, WM_APP_FRAME};
@@ -67,7 +67,7 @@ const VOLUME_PREVIEW_MS: u32 = 10_000;
 const MIXER_RESIZE_DURATION: Duration = Duration::from_millis(200);
 
 pub enum Notice {
-    Device { name: String, kind: DeviceKind, hold_ms: u32 },
+    Device { name: String, kind: DeviceKind, tab: AudioTab, hold_ms: u32 },
     Volume {
         level: f32,
         muted: bool,
@@ -840,7 +840,7 @@ fn paint_osd(state: &mut OsdState) {
         rt.Clear(Some(&theme.clear_color(state.has_backdrop)));
 
         match &state.notice {
-            Notice::Device { name, kind, .. } => paint_device(state, &rt, name, *kind),
+            Notice::Device { name, kind, tab, .. } => paint_device(state, &rt, name, *kind, *tab),
             Notice::Volume { level, muted, .. } => paint_volume(state, &rt, *level, *muted),
         }
         if let Some(mixer) = &state.mixer {
@@ -857,7 +857,7 @@ fn paint_osd(state: &mut OsdState) {
     }
 }
 
-fn paint_device(state: &OsdState, rt: &ID2D1HwndRenderTarget, name: &str, kind: DeviceKind) {
+fn paint_device(state: &OsdState, rt: &ID2D1HwndRenderTarget, name: &str, kind: DeviceKind, tab: AudioTab) {
     let theme = state.theme;
     unsafe {
         if let (Ok(accent_brush), Ok(text_brush), Ok(sub_brush), Ok(badge_brush)) = (
@@ -893,7 +893,11 @@ fn paint_device(state: &OsdState, rt: &ID2D1HwndRenderTarget, name: &str, kind: 
             crate::panel::draw_device_icon(rt, kind, 36.0, 32.0, &accent_brush);
 
             // Caption + device name
-            let cap_w: Vec<u16> = "已切换播放设备".encode_utf16().collect();
+            let caption = match tab {
+                AudioTab::Playback => "已切换播放设备",
+                AudioTab::Capture => "已切换麦克风设备",
+            };
+            let cap_w: Vec<u16> = caption.encode_utf16().collect();
             rt.DrawText(
                 &cap_w,
                 &state.font_caption,

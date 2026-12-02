@@ -85,17 +85,19 @@ pub enum HotkeyAction {
     VolumeDown = 104,
     PreviousTrack = 105,
     NextTrack = 106,
+    CycleCapture = 107,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 6] = [
-        Self::Cycle, Self::Panel, Self::VolumeUp, Self::VolumeDown,
+    pub const ALL: [Self; 7] = [
+        Self::Cycle, Self::CycleCapture, Self::Panel, Self::VolumeUp, Self::VolumeDown,
         Self::PreviousTrack, Self::NextTrack,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Cycle => "轮换播放设备",
+            Self::CycleCapture => "轮换麦克风设备",
             Self::Panel => "呼出面板",
             Self::VolumeUp => "提高系统音量",
             Self::VolumeDown => "降低系统音量",
@@ -107,6 +109,11 @@ impl HotkeyAction {
     pub fn repeat(self) -> bool {
         matches!(self, Self::VolumeUp | Self::VolumeDown)
     }
+
+    pub const AUDIO_SHORTCUTS: [Self; 6] = [
+        Self::Cycle, Self::CycleCapture, Self::VolumeUp, Self::VolumeDown,
+        Self::PreviousTrack, Self::NextTrack,
+    ];
 }
 
 pub fn vk_to_name(vk: u32) -> String {
@@ -240,6 +247,7 @@ pub struct AppConfig {
     pub show_volume_osd: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    pub fullscreen_hotkeys: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferred_update_tag: Option<String>,
     pub panel_size: Option<PanelSize>,
@@ -249,6 +257,7 @@ pub struct AppConfig {
     pub volume_osd_position: Option<VolumeOsdPosition>,
     /// Global hotkey to cycle to next non-hidden playback device (default: Ctrl+Alt+S)
     pub cycle_hotkey: HotkeySpec,
+    pub cycle_capture_hotkey: HotkeySpec,
     /// Global hotkey to toggle the floating panel (default: Ctrl+Alt+A)
     pub panel_hotkey: HotkeySpec,
     pub volume_up_hotkey: HotkeySpec,
@@ -270,6 +279,7 @@ impl Default for AppConfig {
             show_volume_osd: true,
             auto_check_updates: false,
             auto_download_updates: false,
+            fullscreen_hotkeys: false,
             deferred_update_tag: None,
             panel_size: None,
             font_percent: 100,
@@ -280,6 +290,7 @@ impl Default for AppConfig {
                 modifiers: 2 | 1, // Ctrl + Alt
                 vk: 0x53,         // 'S'
             },
+            cycle_capture_hotkey: HotkeySpec::none(),
             panel_hotkey: HotkeySpec {
                 modifiers: 2 | 1, // Ctrl + Alt
                 vk: 0x41,         // 'A'
@@ -325,6 +336,7 @@ impl AppConfig {
     pub fn hotkey(&self, action: HotkeyAction) -> HotkeySpec {
         match action {
             HotkeyAction::Cycle => self.cycle_hotkey,
+            HotkeyAction::CycleCapture => self.cycle_capture_hotkey,
             HotkeyAction::Panel => self.panel_hotkey,
             HotkeyAction::VolumeUp => self.volume_up_hotkey,
             HotkeyAction::VolumeDown => self.volume_down_hotkey,
@@ -336,6 +348,7 @@ impl AppConfig {
     pub fn set_hotkey(&mut self, action: HotkeyAction, spec: HotkeySpec) {
         let slot = match action {
             HotkeyAction::Cycle => &mut self.cycle_hotkey,
+            HotkeyAction::CycleCapture => &mut self.cycle_capture_hotkey,
             HotkeyAction::Panel => &mut self.panel_hotkey,
             HotkeyAction::VolumeUp => &mut self.volume_up_hotkey,
             HotkeyAction::VolumeDown => &mut self.volume_down_hotkey,
