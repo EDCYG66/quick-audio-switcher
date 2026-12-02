@@ -1,0 +1,470 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
+
+const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const STARTUP_VALUE_NAME: &str = "QuickAudioSwitcher";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySpec {
+    /// Bitmask: 1=Alt, 2=Ctrl, 4=Shift, 8=Win
+    pub modifiers: u32,
+    /// Win32 Virtual-Key code (e.g. 0x53 = 'S')
+    pub vk: u32,
+}
+
+impl HotkeySpec {
+    pub fn none() -> Self {
+        Self { modifiers: 0, vk: 0 }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.vk != 0
+    }
+
+    pub fn win32_modifiers(&self, repeat: bool) -> HOT_KEY_MODIFIERS {
+        let mut m = if repeat { HOT_KEY_MODIFIERS(0) } else { MOD_NOREPEAT };
+        if self.modifiers & 1 != 0 {
+            m |= MOD_ALT;
+        }
+        if self.modifiers & 2 != 0 {
+            m |= MOD_CONTROL;
+        }
+        if self.modifiers & 4 != 0 {
+            m |= MOD_SHIFT;
+        }
+        if self.modifiers & 8 != 0 {
+            m |= MOD_WIN;
+        }
+        m
+    }
+
+    pub fn format_display(&self) -> String {
+        if !self.is_valid() {
+            return "未设置".to_string();
+        }
+        self.format_keys()
+    }
+
+    pub fn format_keys(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.modifiers & 2 != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if self.modifiers & 1 != 0 {
+            parts.push("Alt".to_string());
+        }
+        if self.modifiers & 4 != 0 {
+            parts.push("Shift".to_string());
+        }
+        if self.modifiers & 8 != 0 {
+            parts.push("Win".to_string());
+        }
+        if self.is_valid() {
+            parts.push(vk_to_name(self.vk));
+        }
+        parts.join(" + ")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum HotkeyAction {
+    Cycle = 101,
+    Panel = 102,
+    VolumeUp = 103,
+    VolumeDown = 104,
+    PreviousTrack = 105,
+    NextTrack = 106,
+}
+
+impl HotkeyAction {
+    pub const ALL: [Self; 6] = [
+        Self::Cycle, Self::Panel, Self::VolumeUp, Self::VolumeDown,
+        Self::PreviousTrack, Self::NextTrack,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cycle => "轮换播放设备",
+            Self::Panel => "呼出面板",
+            Self::VolumeUp => "提高系统音量",
+            Self::VolumeDown => "降低系统音量",
+            Self::PreviousTrack => "上一曲",
+            Self::NextTrack => "下一曲",
+        }
+    }
+
+    pub fn repeat(self) -> bool {
+        matches!(self, Self::VolumeUp | Self::VolumeDown)
+    }
+}
+
+pub fn vk_to_name(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x20 => "Space".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x1B => "Esc".to_string(),
+        0xC0 => "`".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xDC => "\\".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0x26 => "Up".to_string(),
+        0x28 => "Down".to_string(),
+        0x25 => "Left".to_string(),
+        0x27 => "Right".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PgUp".to_string(),
+        0x22 => "PgDn".to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        _ => format!("VK_{:02X}", vk),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackgroundMaterial {
+    Mica,
+    MicaAlt,
+    Acrylic,
+    #[default]
+    Solid,
+}
+
+impl BackgroundMaterial {
+    pub const OPTIONS: [Self; 4] = [Self::Mica, Self::MicaAlt, Self::Acrylic, Self::Solid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mica => "Mica",
+            Self::MicaAlt => "Mica Alt",
+            Self::Acrylic => "亚克力（半透明）",
+            Self::Solid => "纯色",
+        }
+    }
+}
+
+const POPUP_DURATIONS_MS: [u32; 13] = [500, 800, 1000, 1200, 1500, 1600, 2000, 2500, 3000, 4000, 5000, 8000, 10_000];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    Device,
+    Volume,
+}
+
+impl PopupKind {
+    fn default_hold_ms(self) -> u32 {
+        match self {
+            Self::Device => 1600,
+            Self::Volume => 1200,
+        }
+    }
+
+    pub fn step(current: u32, increase: bool) -> u32 {
+        if increase {
+            POPUP_DURATIONS_MS.into_iter().find(|&ms| ms > current).unwrap_or(current)
+        } else {
+            POPUP_DURATIONS_MS.into_iter().rev().find(|&ms| ms < current).unwrap_or(current)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// UI Theme: System / Light / Dark
+    pub theme_mode: ThemeMode,
+    pub background_material: BackgroundMaterial,
+    pub pin_tray_icon: bool,
+    /// Also switch Default Communications device when switching Default device
+    pub sync_communications: bool,
+    /// Show lightweight corner OSD when switching via hotkey or middle-click
+    pub show_osd: bool,
+    pub show_volume_osd: bool,
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+    device_osd_hold_ms: u32,
+    volume_osd_hold_ms: u32,
+    pub volume_osd_position: Option<VolumeOsdPosition>,
+    /// Global hotkey to cycle to next non-hidden playback device (default: Ctrl+Alt+S)
+    pub cycle_hotkey: HotkeySpec,
+    /// Global hotkey to toggle the floating panel (default: Ctrl+Alt+A)
+    pub panel_hotkey: HotkeySpec,
+    pub volume_up_hotkey: HotkeySpec,
+    pub volume_down_hotkey: HotkeySpec,
+    pub previous_track_hotkey: HotkeySpec,
+    pub next_track_hotkey: HotkeySpec,
+    /// Hidden device endpoint IDs
+    pub hidden_devices: HashSet<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::System,
+            background_material: BackgroundMaterial::Solid,
+            pin_tray_icon: true,
+            sync_communications: true,
+            show_osd: true,
+            show_volume_osd: true,
+            auto_check_updates: false,
+            auto_download_updates: false,
+            device_osd_hold_ms: PopupKind::Device.default_hold_ms(),
+            volume_osd_hold_ms: PopupKind::Volume.default_hold_ms(),
+            volume_osd_position: None,
+            cycle_hotkey: HotkeySpec {
+                modifiers: 2 | 1, // Ctrl + Alt
+                vk: 0x53,         // 'S'
+            },
+            panel_hotkey: HotkeySpec {
+                modifiers: 2 | 1, // Ctrl + Alt
+                vk: 0x41,         // 'A'
+            },
+            volume_up_hotkey: HotkeySpec::none(),
+            volume_down_hotkey: HotkeySpec::none(),
+            previous_track_hotkey: HotkeySpec::none(),
+            next_track_hotkey: HotkeySpec::none(),
+            hidden_devices: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeOsdPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl AppConfig {
+    pub fn popup_hold_ms(&self, kind: PopupKind) -> u32 {
+        let stored = match kind {
+            PopupKind::Device => self.device_osd_hold_ms,
+            PopupKind::Volume => self.volume_osd_hold_ms,
+        };
+        stored.clamp(POPUP_DURATIONS_MS[0], POPUP_DURATIONS_MS[POPUP_DURATIONS_MS.len() - 1])
+    }
+
+    pub fn adjust_popup_hold(&mut self, kind: PopupKind, increase: bool) {
+        let duration = PopupKind::step(self.popup_hold_ms(kind), increase);
+        match kind {
+            PopupKind::Device => self.device_osd_hold_ms = duration,
+            PopupKind::Volume => self.volume_osd_hold_ms = duration,
+        }
+    }
+
+    pub fn hotkey(&self, action: HotkeyAction) -> HotkeySpec {
+        match action {
+            HotkeyAction::Cycle => self.cycle_hotkey,
+            HotkeyAction::Panel => self.panel_hotkey,
+            HotkeyAction::VolumeUp => self.volume_up_hotkey,
+            HotkeyAction::VolumeDown => self.volume_down_hotkey,
+            HotkeyAction::PreviousTrack => self.previous_track_hotkey,
+            HotkeyAction::NextTrack => self.next_track_hotkey,
+        }
+    }
+
+    pub fn set_hotkey(&mut self, action: HotkeyAction, spec: HotkeySpec) {
+        let slot = match action {
+            HotkeyAction::Cycle => &mut self.cycle_hotkey,
+            HotkeyAction::Panel => &mut self.panel_hotkey,
+            HotkeyAction::VolumeUp => &mut self.volume_up_hotkey,
+            HotkeyAction::VolumeDown => &mut self.volume_down_hotkey,
+            HotkeyAction::PreviousTrack => &mut self.previous_track_hotkey,
+            HotkeyAction::NextTrack => &mut self.next_track_hotkey,
+        };
+        *slot = spec;
+    }
+
+    pub fn config_path() -> PathBuf {
+        // Portable-first: keep config.json beside the .exe if writable; otherwise use %APPDATA%
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let candidate = dir.join("config.json");
+                if candidate.exists() || is_dir_writable(dir) {
+                    return candidate;
+                }
+            }
+        }
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("QuickAudioSwitcher").join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(&path, json);
+        }
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden_devices.contains(id)
+    }
+
+    pub fn toggle_hidden(&mut self, id: &str) -> bool {
+        let now_hidden = if self.hidden_devices.contains(id) {
+            self.hidden_devices.remove(id);
+            false
+        } else {
+            self.hidden_devices.insert(id.to_string());
+            true
+        };
+        self.save();
+        now_hidden
+    }
+}
+
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".qas_write_probe");
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = to_wide_null(RUN_KEY_PATH);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let val_name = to_wide_null(STARTUP_VALUE_NAME);
+        let mut buf_size: u32 = 0;
+        let exists = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut buf_size),
+        )
+        .is_ok()
+            && buf_size > 2;
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn set_autostart_enabled(enable: bool) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = to_wide_null(RUN_KEY_PATH);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let val_name = to_wide_null(STARTUP_VALUE_NAME);
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.display());
+                let wide = to_wide_null(&cmd);
+                let bytes = std::slice::from_raw_parts(
+                    wide.as_ptr() as *const u8,
+                    wide.len() * std::mem::size_of::<u16>(),
+                );
+                RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            true
+        };
+        let _ = RegCloseKey(hkey);
+        let _ = PWSTR::null();
+        ok
+    }
+}

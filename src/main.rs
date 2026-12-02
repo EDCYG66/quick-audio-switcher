@@ -1,0 +1,1655 @@
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod config;
+mod display;
+mod frame_clock;
+mod instance;
+mod media;
+mod mixer;
+mod osd;
+mod panel;
+mod theme;
+mod tray;
+mod tray_pin;
+mod updater;
+mod volume_preview;
+mod wallpaper;
+
+use audio::{AudioDevice, AudioManager, AudioTab, WM_APP_AUDIO_CHANGED};
+use config::{
+    is_autostart_enabled, set_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction,
+    HotkeySpec, PopupKind, ThemeMode, VolumeOsdPosition,
+};
+use frame_clock::{FrameClock, WM_APP_FRAME};
+use instance::{Instance, WM_APP_SHOW_PANEL};
+use mixer::SessionMixer;
+use media::{MediaController, TrackDirection};
+use panel::{apply_window_layout, HitTarget, PanelView, SettingsPage, WindowLayout};
+use std::cell::RefCell;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use theme::{apply_window_appearance, WindowAppearance};
+use tray::{
+    TrayIcon, CMD_CYCLE_NEXT, CMD_CYCLE_THEME, CMD_DEVICE_BASE, CMD_EXIT, CMD_OPEN_PANEL,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_SYNC_COMM, TRAY_PIN_TIMER, WM_APP_TRAY,
+};
+use windows::core::{w, Error, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, RedrawWindow, UpdateWindow, PAINTSTRUCT, RDW_FRAME,
+    RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_LWIN, VK_MENU, VK_PACKET, VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_SETFOREGROUND, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
+    WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const PANEL_CLASS: PCWSTR = w!("QuickAudioSwitcherPanelWnd");
+const DRAG_WRITE_INTERVAL: Duration = Duration::from_millis(32);
+const VOLUME_HOTKEY_STEP: f32 = 0.05;
+const PAINT_RETRY_TIMER: usize = 7003;
+const FRAME_FALLBACK_TIMER: usize = 7004;
+const BACKDROP_REFRESH_TIMER: usize = 7005;
+const MIXER_REFRESH_TIMER: usize = 7006;
+const UPDATE_TIMER: usize = 7007;
+const MIXER_REFRESH_MS: u32 = 600;
+const BACKDROP_REFRESH_MS: u32 = 40;
+const BACKDROP_FINAL_REFRESH_MS: u32 = 110;
+const MAX_PAINT_RETRIES: u8 = 3;
+
+struct AppState {
+    hwnd: HWND,
+    audio: AudioManager,
+    config: AppConfig,
+    panel: PanelView,
+    updater: updater::Updater,
+    mixer: SessionMixer,
+    mixer_drag: Option<MixerDrag>,
+    tray: TrayIcon,
+    media: MediaController,
+    wm_taskbar_created: u32,
+    tracking_mouse: bool,
+    paint_retries: u8,
+    backdrop_refresh_pending: bool,
+    last_drag_write: Instant,
+    last_deactivate: Option<Instant>,
+}
+
+struct MixerDrag {
+    id: String,
+    level: f32,
+    written: Option<f32>,
+}
+
+/// Side-effect actions returned from APP borrow scopes and executed ONLY AFTER
+/// the RefCell borrow is dropped, preventing synchronous Win32 WndProc re-entrancy.
+#[derive(Default)]
+struct UiActions {
+    resize: Option<(WindowLayout, bool)>,
+    appearance: Option<WindowAppearance>,
+    repaint: bool,
+    repaint_now: bool,
+    show_panel: bool,
+    focus_panel: bool,
+    hide_panel: bool,
+    start_anim: bool,
+    stop_anim: bool,
+    set_capture: bool,
+    release_capture: bool,
+    preview_volume: bool,
+    destroy_window: bool,
+    open_taskbar_settings: bool,
+    open_location: Option<HSTRING>,
+    osd: Option<(osd::Notice, ThemeMode, BackgroundMaterial)>,
+    dismiss_volume_osd: bool,
+    context_menu: Option<(Vec<AudioDevice>, bool, bool, ThemeMode)>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static FRAME_CLOCK: RefCell<FrameClock> = RefCell::new(FrameClock::default());
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut borrow = cell.try_borrow_mut().ok()?;
+        borrow.as_mut().map(f)
+    })
+}
+
+fn save_volume_osd_position(position: VolumeOsdPosition) {
+    with_app(|app| {
+        if app.config.volume_osd_position != Some(position) {
+            app.config.volume_osd_position = Some(position);
+            app.config.save();
+        }
+    });
+}
+
+fn default_popup_playback_device() -> Option<windows::Win32::Media::Audio::IMMDevice> {
+    with_app(|app| app.audio.default_playback_device()).flatten()
+}
+
+fn set_popup_playback_volume(level: f32, released: bool) -> Option<audio::VolumeState> {
+    let (hwnd, volume, repaint) = with_app(|app| {
+        app.audio.refresh_playback_volume();
+        app.audio.set_playback_volume(level);
+        let volume = app.audio.playback_volume.clone();
+        if released {
+            app.refresh_tray();
+            if volume.available && !volume.muted && volume.level > 0.001 {
+                app.audio.play_volume_preview();
+            }
+        }
+        (app.hwnd, volume, !app.panel.show_settings && app.panel.active_tab == AudioTab::Playback)
+    })?;
+    if repaint && panel_is_open(hwnd) {
+        run_actions(hwnd, UiActions { start_anim: true, repaint: true, ..Default::default() });
+    }
+    Some(volume)
+}
+
+fn panel_is_open(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+unsafe fn activate_panel(hwnd: HWND) {
+    let _ = SetForegroundWindow(hwnd);
+    if GetForegroundWindow() == hwnd { let _ = SetFocus(hwnd); }
+}
+
+fn run_actions(hwnd: HWND, actions: UiActions) {
+    unsafe {
+        if actions.stop_anim {
+            FRAME_CLOCK.with_borrow_mut(FrameClock::stop);
+            let _ = KillTimer(hwnd, FRAME_FALLBACK_TIMER);
+        }
+        if actions.hide_panel {
+            let _ = KillTimer(hwnd, PAINT_RETRY_TIMER);
+            let _ = KillTimer(hwnd, BACKDROP_REFRESH_TIMER);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if let Some((layout, activate)) = actions.resize {
+            apply_window_layout(hwnd, layout, activate);
+            with_app(|app| app.panel.sync_rt_size(layout));
+        }
+        if actions.show_panel {
+            let command = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(hwnd, command);
+            activate_panel(hwnd);
+        } else if actions.focus_panel && GetForegroundWindow() == hwnd {
+            let _ = SetFocus(hwnd);
+        }
+        let applied_backdrop = actions.appearance.map(|appearance| {
+            let has_backdrop = apply_window_appearance(hwnd, appearance);
+            let refresh = with_app(|app| {
+                app.panel.set_backdrop(appearance.material, has_backdrop);
+                app.paint_retries = 0;
+                let refresh = app.panel.needs_backdrop_refresh();
+                app.backdrop_refresh_pending = refresh;
+                refresh
+            }).unwrap_or(false);
+            refresh
+        });
+        if actions.start_anim {
+            with_app(|app| app.panel.begin_animation());
+            if FRAME_CLOCK.with_borrow_mut(|clock| clock.start(hwnd)) {
+                let _ = KillTimer(hwnd, FRAME_FALLBACK_TIMER);
+            } else {
+                let _ = SetTimer(hwnd, FRAME_FALLBACK_TIMER, 16, None);
+            }
+        }
+        if actions.set_capture {
+            SetCapture(hwnd);
+        }
+        if actions.release_capture && GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        if actions.preview_volume {
+            with_app(|app| app.audio.play_volume_preview());
+        }
+        if let Some((notice, mode, material)) = actions.osd {
+            osd::show_osd(notice, mode, material);
+        }
+        if actions.dismiss_volume_osd {
+            osd::dismiss_volume();
+        }
+        if let Some(has_backdrop) = applied_backdrop {
+            // Wait for DWM to pick up the new frame and activation before presenting it.
+            let _ = DwmFlush();
+            let _ = KillTimer(hwnd, BACKDROP_REFRESH_TIMER);
+            if has_backdrop && panel_is_open(hwnd) {
+                let _ = SetTimer(hwnd, BACKDROP_REFRESH_TIMER, BACKDROP_REFRESH_MS, None);
+            }
+        }
+        if actions.repaint || actions.repaint_now || applied_backdrop.is_some() {
+            let _ = InvalidateRect(hwnd, None, false);
+            if actions.repaint_now || applied_backdrop.is_some() {
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+        if let Some((devices, sync_comm, autostart, mode)) = actions.context_menu {
+            tray::show_context_menu(hwnd, &devices, sync_comm, autostart, mode);
+        }
+        if actions.open_taskbar_settings {
+            let _ = ShellExecuteW(hwnd, w!("open"), w!("ms-settings:taskbar"), None, None, SW_SHOW);
+        }
+        if let Some(location) = actions.open_location {
+            let _ = ShellExecuteW(None, w!("open"), &location, None, None, SW_SHOW);
+        }
+        if actions.destroy_window {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    unsafe {
+        display::init_dpi_awareness();
+
+        let _lock = match instance::acquire(PANEL_CLASS) {
+            Ok(Instance::Primary(lock)) => lock,
+            Ok(Instance::ActivatedExisting) => return ExitCode::SUCCESS,
+            Ok(Instance::Busy) => {
+                return startup_error("当前桌面中的 QuickAudioSwitcher 没有响应。请退出已有实例后再试。".into());
+            }
+            Err(err) => return startup_error(format!("无法检查已有实例。\n{err}")),
+        };
+
+        if let Err(err) = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
+            return startup_error(format!("无法初始化 Windows COM。\n{err}"));
+        }
+
+        let result = run_app();
+        CoUninitialize();
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => startup_error(format!("QuickAudioSwitcher 无法启动或继续运行。\n{err}")),
+        }
+    }
+}
+
+fn startup_error(message: String) -> ExitCode {
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("QuickAudioSwitcher"),
+            MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+    ExitCode::FAILURE
+}
+
+unsafe fn run_app() -> windows::core::Result<()> {
+    let hinstance = GetModuleHandleW(None)?;
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(panel_wnd_proc),
+        hInstance: hinstance.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        lpszClassName: PANEL_CLASS,
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return Err(Error::from_win32());
+    }
+
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        PANEL_CLASS,
+        w!("QuickAudioSwitcher"),
+        WS_POPUP,
+        0,
+        0,
+        348,
+        260,
+        None,
+        None,
+        hinstance,
+        None,
+    )?;
+    // The panel records physical shortcuts and has no text input controls.
+    let _ = ImmAssociateContextEx(hwnd, None, 0);
+
+    let wm_taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+    let _ = osd::init_osd();
+
+    let config = AppConfig::load();
+    let audio = AudioManager::new(hwnd)?;
+    let panel = PanelView::new(hwnd)?;
+    let _theme_watcher = theme::ThemeWatcher::new(hwnd).ok();
+    let tooltip = format_tooltip(&audio);
+    let tray = TrayIcon::new(hwnd, &tooltip, config.pin_tray_icon);
+
+    register_hotkeys(hwnd, &config, None);
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(AppState {
+            hwnd,
+            audio,
+            config,
+            panel,
+            updater: updater::Updater::default(),
+            mixer: SessionMixer::default(),
+            mixer_drag: None,
+            tray,
+            media: MediaController::default(),
+            wm_taskbar_created,
+            tracking_mouse: false,
+            paint_retries: 0,
+            backdrop_refresh_pending: false,
+            last_drag_write: Instant::now(),
+            last_deactivate: None,
+        });
+    });
+    if with_app(|app| app.config.auto_check_updates) == Some(true) {
+        let _ = SetTimer(hwnd, UPDATE_TIMER, 1500, None);
+    }
+
+    // Pure event-driven message loop: sleeps at 0.0% CPU when idle
+    let mut msg = MSG::default();
+    let loop_result = loop {
+        match GetMessageW(&mut msg, None, 0, 0).0 {
+            0 => break Ok(()),
+            -1 => break Err(Error::from_win32()),
+            _ => {}
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    };
+
+    FRAME_CLOCK.with_borrow_mut(FrameClock::stop);
+    APP.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut() {
+            *b = None;
+        }
+    });
+    loop_result
+}
+
+fn format_tooltip(audio: &AudioManager) -> String {
+    let name = audio.current_playback_name();
+    let vol = if audio.playback_volume.muted {
+        "静音".to_string()
+    } else {
+        format!("{}%", (audio.playback_volume.level * 100.0).round() as i32)
+    };
+    format!("QuickAudioSwitcher\n{} ({})", name, vol)
+}
+
+fn register_hotkeys(hwnd: HWND, cfg: &AppConfig, already_registered: Option<HotkeyAction>) {
+    for action in HotkeyAction::ALL {
+        if already_registered != Some(action) {
+            let _ = register_hotkey(hwnd, action, cfg.hotkey(action));
+        }
+    }
+}
+
+fn register_hotkey(hwnd: HWND, action: HotkeyAction, spec: HotkeySpec) -> windows::core::Result<()> {
+    if spec.is_valid() {
+        unsafe { RegisterHotKey(hwnd, action as i32, spec.win32_modifiers(action.repeat()), spec.vk)?; }
+    }
+    Ok(())
+}
+
+fn unregister_hotkeys(hwnd: HWND) {
+    for action in HotkeyAction::ALL {
+        unsafe { let _ = UnregisterHotKey(hwnd, action as i32); }
+    }
+}
+
+impl AppState {
+    fn cancel_hotkey_recording(&mut self) -> bool {
+        self.panel.hotkey_error = None;
+        self.panel.hotkey_preview = None;
+        let was_recording = self.panel.recording_hotkey.take().is_some();
+        if was_recording {
+            register_hotkeys(self.hwnd, &self.config, None);
+        }
+        was_recording
+    }
+
+    fn record_hotkey(&mut self, action: HotkeyAction) {
+        if self.panel.recording_hotkey == Some(action) {
+            self.cancel_hotkey_recording();
+        } else {
+            if self.panel.recording_hotkey.is_none() {
+                unregister_hotkeys(self.hwnd);
+            }
+            self.panel.recording_hotkey = Some(action);
+            self.panel.hotkey_error = None;
+            self.panel.hotkey_preview = None;
+        }
+    }
+
+    fn save_recorded_hotkey(&mut self, action: HotkeyAction, spec: HotkeySpec) {
+        if spec.is_valid() && HotkeyAction::ALL.into_iter()
+            .any(|other| other != action && self.config.hotkey(other) == spec)
+        {
+            self.panel.hotkey_error = Some("此组合键已分配给本工具的其他操作");
+            return;
+        }
+        if register_hotkey(self.hwnd, action, spec).is_err() {
+            self.panel.hotkey_error = Some("此组合键被占用或无法注册，请换一个");
+            return;
+        }
+        self.config.set_hotkey(action, spec);
+        self.config.save();
+        self.panel.recording_hotkey = None;
+        self.panel.hotkey_error = None;
+        self.panel.hotkey_preview = None;
+        register_hotkeys(self.hwnd, &self.config, Some(action));
+    }
+
+    fn adjust_system_volume(&mut self, delta: f32) -> UiActions {
+        let release_capture = self.finish_drags();
+        self.audio.adjust_playback_volume(delta);
+        self.refresh_tray();
+        let show_slider = unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            && !self.panel.show_settings && self.panel.active_tab == AudioTab::Playback;
+        UiActions {
+            release_capture,
+            start_anim: show_slider,
+            repaint: show_slider,
+            ..Default::default()
+        }
+    }
+
+    fn adjust_volume_hotkey(&mut self, delta: f32) -> UiActions {
+        let mut actions = self.adjust_system_volume(delta);
+        if self.config.show_volume_osd && self.audio.playback_volume.available {
+            actions.osd = Some(self.volume_notice(false));
+        }
+        actions
+    }
+
+    fn volume_notice(&self, preview: bool) -> (osd::Notice, ThemeMode, BackgroundMaterial) {
+        let volume = &self.audio.playback_volume;
+        (
+            osd::Notice::Volume {
+                level: volume.level,
+                muted: volume.muted,
+                position: self.config.volume_osd_position,
+                preview,
+                hold_ms: self.config.popup_hold_ms(PopupKind::Volume),
+            },
+            self.config.theme_mode,
+            self.config.background_material,
+        )
+    }
+
+    fn compute_panel_layout(&mut self) -> WindowLayout {
+        let count = self
+            .panel
+            .visible_devices(self.audio.devices_for(self.panel.active_tab), &self.config)
+            .len();
+        self.panel.compute_layout(count)
+    }
+
+    fn refresh_tray(&mut self) {
+        let tip = format_tooltip(&self.audio);
+        self.tray.update(&tip);
+    }
+
+    fn write_drag_volume(&mut self, level: f32) {
+        let current = &self.audio.playback_volume;
+        if level != current.level || (level > 0.001 && current.muted) {
+            self.audio.set_playback_volume(level);
+            self.last_drag_write = Instant::now();
+        }
+    }
+
+    fn finish_volume_drag(&mut self) -> bool {
+        let Some(level) = self.panel.take_drag_volume() else {
+            return false;
+        };
+        self.write_drag_volume(level);
+        self.refresh_tray();
+        true
+    }
+
+    fn finish_drags(&mut self) -> bool {
+        self.finish_volume_drag() | self.finish_mixer_drag()
+    }
+
+    fn refresh_mixer(&mut self) -> bool {
+        let rows = self.mixer.refresh(self.audio.default_playback_device());
+        self.panel.replace_mixer_rows(rows)
+    }
+
+    fn collapse_mixer(&mut self) {
+        if self.panel.mixer_open {
+            self.panel.mixer_open = false;
+            self.panel.replace_mixer_rows(Vec::new());
+            self.mixer = SessionMixer::default();
+            unsafe { let _ = KillTimer(self.hwnd, MIXER_REFRESH_TIMER); }
+        }
+    }
+
+    fn update_mixer_drag(&mut self, x: f32) {
+        if let Some(drag) = &mut self.mixer_drag {
+            drag.level = self.panel.update_mixer_level(&drag.id, x);
+        }
+    }
+
+    fn write_mixer_drag(&mut self) {
+        if let Some(drag) = &mut self.mixer_drag {
+            if drag.written != Some(drag.level) {
+                self.mixer.set_level(&drag.id, drag.level);
+                drag.written = Some(drag.level);
+                self.last_drag_write = Instant::now();
+            }
+        }
+    }
+
+    fn finish_mixer_drag(&mut self) -> bool {
+        self.write_mixer_drag();
+        self.mixer_drag.take().is_some()
+    }
+
+    fn sync_mic_monitor(&mut self, panel_visible: bool) {
+        if panel_visible && self.panel.is_mic_live_active() {
+            self.audio.ensure_mic_monitor();
+        } else {
+            self.audio.stop_mic_monitor();
+        }
+    }
+
+    fn prepare_open_panel(&mut self) -> UiActions {
+        let release_capture = self.finish_drags();
+        self.collapse_mixer();
+        self.audio.refresh();
+        self.panel.show_settings = false;
+        self.panel.supports_tray_pin = tray_pin::supports_icon_promotion();
+        self.panel.material_menu_open = false;
+        self.panel.anchor_on_pointer_display();
+        self.cancel_hotkey_recording();
+        self.panel.hover_target = HitTarget::None;
+        self.panel.selected_index = None;
+        let devices = self.audio.devices_for(self.panel.active_tab).to_vec();
+        let vol = self.audio.volume_for(self.panel.active_tab);
+        self.panel.snap_animations(&devices, &vol, &self.config);
+        self.sync_mic_monitor(true);
+        let layout = self.compute_panel_layout();
+        self.refresh_tray();
+        UiActions {
+            resize: Some((layout, true)),
+            appearance: Some(self.panel.prepare_appearance(&self.config)),
+            show_panel: true,
+            release_capture,
+            start_anim: self.panel.is_mic_live_active(),
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    fn prepare_hide_panel(&mut self) -> UiActions {
+        let release_capture = self.finish_drags();
+        self.collapse_mixer();
+        self.cancel_hotkey_recording();
+        self.panel.material_menu_open = false;
+        self.audio.stop_mic_monitor();
+        self.panel.release_gpu();
+        UiActions {
+            hide_panel: true,
+            release_capture,
+            stop_anim: true,
+            ..Default::default()
+        }
+    }
+
+    fn prepare_toggle_panel(&mut self) -> UiActions {
+        if panel_is_open(self.hwnd) {
+            self.prepare_hide_panel()
+        } else {
+            if let Some(t) = self.last_deactivate {
+                if t.elapsed() < Duration::from_millis(180) {
+                    self.last_deactivate = None;
+                    return UiActions::default();
+                }
+            }
+            self.prepare_open_panel()
+        }
+    }
+
+    fn prepare_cycle_next(&mut self) -> UiActions {
+        let release_capture = self.finish_drags();
+        let mut actions = UiActions {
+            release_capture,
+            repaint: release_capture,
+            ..Default::default()
+        };
+        let sync = self.config.sync_communications;
+        if let Some(dev) = self
+            .audio
+            .cycle_next_playback(&self.config.hidden_devices, sync)
+        {
+            self.refresh_tray();
+            if self.config.show_osd {
+                let name = if dev.subtitle.trim().is_empty() { dev.name } else { dev.subtitle };
+                actions.osd = Some((
+                    osd::Notice::Device { name, kind: dev.kind, hold_ms: self.config.popup_hold_ms(PopupKind::Device) },
+                    self.config.theme_mode,
+                    self.config.background_material,
+                ));
+            }
+            let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+            if visible {
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+        }
+        actions
+    }
+
+    fn apply_theme_mode(&mut self, mode: ThemeMode) -> UiActions {
+        self.config.theme_mode = mode;
+        self.config.save();
+        UiActions {
+            appearance: Some(self.panel.prepare_appearance(&self.config)),
+            start_anim: true,
+            ..Default::default()
+        }
+    }
+
+    fn begin_page_transition(&mut self) {
+        let tab = self.panel.active_tab;
+        let devices = self.audio.devices_for(tab);
+        let volume = self.audio.volume_for(tab);
+        self.panel.begin_page_transition(devices, &volume, &self.config);
+        self.panel.hover_target = HitTarget::None;
+    }
+
+    fn handle_click(&mut self, x_dip: f32, y_dip: f32) -> UiActions {
+        let mut actions = UiActions::default();
+        let hit = self.panel.hit_test(x_dip, y_dip);
+        if self.panel.material_menu_open
+            && !matches!(hit, HitTarget::MaterialPicker | HitTarget::MaterialChoice(_))
+        {
+            self.panel.material_menu_open = false;
+            if hit != HitTarget::BtnHome {
+                actions.repaint = true;
+                return actions;
+            }
+        }
+        let changes_page = match hit {
+            HitTarget::TabPlayback => self.panel.active_tab != AudioTab::Playback,
+            HitTarget::TabCapture => self.panel.active_tab != AudioTab::Capture,
+            HitTarget::BtnHome | HitTarget::BtnManageHidden | HitTarget::BtnSettings => true,
+            HitTarget::SettingsPage(page) => self.panel.settings_page != page,
+            HitTarget::ToggleMixer => true,
+            _ => false,
+        };
+        if changes_page {
+            self.begin_page_transition();
+            actions.repaint_now = true;
+        }
+        if !matches!(hit, HitTarget::SettingHotkey(_)) {
+            actions.repaint = self.cancel_hotkey_recording();
+        }
+        match hit {
+            HitTarget::TabPlayback | HitTarget::BtnHome => {
+                self.panel.show_settings = false;
+                if hit == HitTarget::BtnHome {
+                    self.panel.manage_hidden = false;
+                    self.panel.hover_target = HitTarget::None;
+                }
+                self.panel.active_tab = AudioTab::Playback;
+                self.panel.scroll_offset = 0;
+                self.panel.selected_index = None;
+                self.panel.reset_active_row_anim();
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::TabCapture => {
+                self.collapse_mixer();
+                self.panel.show_settings = false;
+                self.panel.active_tab = AudioTab::Capture;
+                self.panel.scroll_offset = 0;
+                self.panel.selected_index = None;
+                self.panel.reset_active_row_anim();
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtnManageHidden => {
+                self.panel.show_settings = false;
+                self.panel.manage_hidden = !self.panel.manage_hidden;
+                self.panel.scroll_offset = 0;
+                self.panel.reset_active_row_anim();
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtnSettings => {
+                self.collapse_mixer();
+                self.panel.show_settings = !self.panel.show_settings;
+                self.panel.settings_page = SettingsPage::General;
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::DeviceHideToggle(id) => {
+                self.config.toggle_hidden(&id);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::DeviceRow(id) => {
+                let sync = self.config.sync_communications;
+                self.audio.set_default_device(&id, sync);
+                self.sync_mic_monitor(true);
+                self.refresh_tray();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::MuteButton => {
+                self.audio.toggle_mute(self.panel.active_tab);
+                self.refresh_tray();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::VolumeSlider => {
+                self.audio.refresh_playback_volume();
+                if self.audio.playback_volume.available {
+                    self.panel.drag_volume = Some(self.panel.volume_from_x(x_dip));
+                    self.last_drag_write = Instant::now();
+                    actions.set_capture = true;
+                    actions.start_anim = true;
+                    actions.repaint = true;
+                }
+            }
+            HitTarget::ToggleMixer => {
+                if self.panel.mixer_open {
+                    self.collapse_mixer();
+                } else {
+                    self.panel.mixer_open = true;
+                    self.refresh_mixer();
+                    unsafe { let _ = SetTimer(self.hwnd, MIXER_REFRESH_TIMER, MIXER_REFRESH_MS, None); }
+                }
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::MixerScroll(forward) => actions.repaint = self.panel.scroll_mixer(forward),
+            HitTarget::MixerSlider(id) => {
+                let level = self.panel.update_mixer_level(&id, x_dip);
+                self.mixer_drag = Some(MixerDrag { id, level, written: None });
+                self.last_drag_write = Instant::now();
+                actions.set_capture = true;
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::ThemeSystem => return self.apply_theme_mode(ThemeMode::System),
+            HitTarget::ThemeLight => return self.apply_theme_mode(ThemeMode::Light),
+            HitTarget::ThemeDark => return self.apply_theme_mode(ThemeMode::Dark),
+            HitTarget::MaterialPicker => {
+                self.panel.material_menu_open = !self.panel.material_menu_open;
+                actions.repaint_now = true;
+            }
+            HitTarget::MaterialChoice(material) => {
+                self.panel.material_menu_open = false;
+                if self.config.background_material != material {
+                    self.config.background_material = material;
+                    self.config.save();
+                }
+                actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+            }
+            HitTarget::SettingSyncComm => {
+                self.config.sync_communications = !self.config.sync_communications;
+                self.config.save();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::SettingAutostart => {
+                let cur = is_autostart_enabled();
+                let _ = set_autostart_enabled(!cur);
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::SettingShowOsd => {
+                self.config.show_osd = !self.config.show_osd;
+                self.config.save();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::SettingShowVolumeOsd => {
+                self.config.show_volume_osd = !self.config.show_volume_osd;
+                self.config.save();
+                actions.dismiss_volume_osd = !self.config.show_volume_osd;
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::SettingMoveVolumeOsd => {
+                actions.osd = Some(self.volume_notice(true));
+            }
+            HitTarget::PopupDuration(kind, increase) => {
+                self.config.adjust_popup_hold(kind, increase);
+                self.config.save();
+                actions.repaint_now = true;
+            }
+            HitTarget::SettingPinTray => {
+                self.config.pin_tray_icon = !self.config.pin_tray_icon;
+                self.config.save();
+                self.tray.set_pinned(self.config.pin_tray_icon);
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::OpenTraySettings => {
+                actions = self.prepare_hide_panel();
+                actions.open_taskbar_settings = true;
+            }
+            HitTarget::SettingsPage(page) => {
+                self.panel.settings_page = page;
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::AutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.config.save();
+                unsafe {
+                    if self.config.auto_check_updates {
+                        let _ = SetTimer(self.hwnd, UPDATE_TIMER, 250, None);
+                    } else {
+                        let _ = KillTimer(self.hwnd, UPDATE_TIMER);
+                    }
+                }
+                actions.repaint_now = true;
+            }
+            HitTarget::AutoDownloadUpdates => {
+                self.config.auto_download_updates = !self.config.auto_download_updates;
+                self.config.save();
+                if self.config.auto_download_updates && matches!(self.panel.update_status, updater::Status::Available(_)) {
+                    self.updater.download(self.hwnd, &mut self.panel.update_status);
+                }
+                actions.repaint_now = true;
+            }
+            HitTarget::CheckForUpdates => {
+                actions.repaint_now = self.updater.check(self.hwnd, &mut self.panel.update_status, true);
+            }
+            HitTarget::DownloadUpdate => {
+                actions.repaint_now = self.updater.download(self.hwnd, &mut self.panel.update_status);
+            }
+            HitTarget::OpenUpdateFolder => {
+                if let updater::Status::Downloaded(_, path) = &self.panel.update_status {
+                    actions.open_location = path.parent().map(|directory| HSTRING::from(directory.as_os_str()));
+                }
+            }
+            HitTarget::OpenProject => actions.open_location = Some(HSTRING::from(updater::PROJECT_URL)),
+            HitTarget::OpenReleases => actions.open_location = Some(HSTRING::from(format!("{}/releases", updater::PROJECT_URL))),
+            HitTarget::SettingHotkey(action) => {
+                self.record_hotkey(action);
+                actions.focus_panel = self.panel.recording_hotkey.is_some();
+                actions.repaint_now = true;
+            }
+            HitTarget::SettingExitApp => {
+                actions.stop_anim = true;
+                actions.destroy_window = true;
+            }
+            HitTarget::None | HitTarget::MixerArea => {}
+        }
+        actions
+    }
+
+    fn handle_recording_key(&mut self, vk: u32, pressed: bool, repeat: bool) -> Option<UiActions> {
+        let action = self.panel.recording_hotkey?;
+        let modifier = is_modifier_vk(vk);
+        if repeat || (!pressed && !modifier) || vk == VK_PACKET.0 as u32 || vk == VK_PROCESSKEY.0 as u32 {
+            return Some(UiActions::default());
+        }
+
+        let mods = current_modifiers();
+        if modifier {
+            if self.panel.hotkey_preview.is_none_or(|spec| !spec.is_valid()) || pressed {
+                self.panel.hotkey_preview = (mods != 0).then_some(HotkeySpec { modifiers: mods, vk: 0 });
+            }
+            if pressed {
+                self.panel.hotkey_error = None;
+            }
+        } else if mods == 0 && vk == VK_ESCAPE.0 as u32 {
+            self.cancel_hotkey_recording();
+        } else if mods == 0 && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) {
+            self.save_recorded_hotkey(action, HotkeySpec::none());
+        } else {
+            let spec = HotkeySpec { modifiers: mods, vk };
+            self.panel.hotkey_preview = Some(spec);
+            if mods == 0 && !(0x70..=0x87).contains(&vk) {
+                self.panel.hotkey_error = Some("请加 Ctrl、Alt、Shift 或 Win 键");
+            } else {
+                self.save_recorded_hotkey(action, spec);
+            }
+        }
+        Some(UiActions { repaint_now: true, ..Default::default() })
+    }
+
+    fn handle_key(&mut self, vk: u32) -> UiActions {
+        let mut actions = UiActions::default();
+
+        if vk == VK_ESCAPE.0 as u32 {
+            if self.panel.material_menu_open {
+                self.panel.material_menu_open = false;
+                actions.repaint = true;
+                return actions;
+            }
+            if self.panel.show_settings {
+                self.begin_page_transition();
+                self.panel.show_settings = false;
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint_now = true;
+                return actions;
+            } else {
+                return self.prepare_hide_panel();
+            }
+        }
+
+        if self.panel.show_settings {
+            return actions;
+        }
+
+        if vk == VK_TAB.0 as u32 {
+            self.begin_page_transition();
+            self.collapse_mixer();
+            self.panel.active_tab = match self.panel.active_tab {
+                AudioTab::Playback => AudioTab::Capture,
+                AudioTab::Capture => AudioTab::Playback,
+            };
+            self.panel.scroll_offset = 0;
+            self.panel.selected_index = None;
+            self.panel.reset_active_row_anim();
+            self.sync_mic_monitor(true);
+            actions.resize = Some((self.compute_panel_layout(), false));
+            actions.start_anim = true;
+            actions.repaint_now = true;
+            return actions;
+        }
+
+        let visible_ids: Vec<String> = self
+            .panel
+            .visible_devices(self.audio.devices_for(self.panel.active_tab), &self.config)
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
+
+        if vk == VK_UP.0 as u32 && !visible_ids.is_empty() {
+            let next = match self.panel.selected_index {
+                Some(i) if i > 0 => i - 1,
+                _ => visible_ids.len() - 1,
+            };
+            self.panel.selected_index = Some(next);
+            if next < self.panel.scroll_offset {
+                self.panel.scroll_offset = next;
+            } else if next >= self.panel.scroll_offset + self.panel.visible_device_rows {
+                self.panel.scroll_offset = next + 1 - self.panel.visible_device_rows;
+            }
+            actions.repaint = true;
+        } else if vk == VK_DOWN.0 as u32 && !visible_ids.is_empty() {
+            let next = match self.panel.selected_index {
+                Some(i) if i + 1 < visible_ids.len() => i + 1,
+                _ => 0,
+            };
+            self.panel.selected_index = Some(next);
+            if next < self.panel.scroll_offset {
+                self.panel.scroll_offset = next;
+            } else if next >= self.panel.scroll_offset + self.panel.visible_device_rows {
+                self.panel.scroll_offset = next + 1 - self.panel.visible_device_rows;
+            }
+            actions.repaint = true;
+        } else if vk == VK_RETURN.0 as u32 {
+            if let Some(idx) = self.panel.selected_index {
+                if let Some(id) = visible_ids.get(idx) {
+                    let sync = self.config.sync_communications;
+                    self.audio.set_default_device(id, sync);
+                    self.sync_mic_monitor(true);
+                    self.refresh_tray();
+                    actions.start_anim = true;
+                    actions.repaint = true;
+                }
+            }
+        } else if vk == VK_LEFT.0 as u32 && self.panel.active_tab == AudioTab::Playback {
+            return self.adjust_system_volume(-VOLUME_HOTKEY_STEP);
+        } else if vk == VK_RIGHT.0 as u32 && self.panel.active_tab == AudioTab::Playback {
+            return self.adjust_system_volume(VOLUME_HOTKEY_STEP);
+        }
+        actions
+    }
+}
+
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
+    )
+}
+
+fn current_modifiers() -> u32 {
+    unsafe {
+        let mut mods = 0u32;
+        if (GetKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0 {
+            mods |= 1;
+        }
+        if (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 {
+            mods |= 2;
+        }
+        if (GetKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0 {
+            mods |= 4;
+        }
+        if ((GetKeyState(VK_LWIN.0 as i32) as u16) & 0x8000 != 0)
+            || ((GetKeyState(VK_RWIN.0 as i32) as u16) & 0x8000 != 0)
+        {
+            mods |= 8;
+        }
+        mods
+    }
+}
+
+fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    (x, y)
+}
+
+unsafe extern "system" fn panel_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let is_taskbar_created = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| {
+                b.as_ref()
+                    .map(|a| a.wm_taskbar_created != 0 && msg == a.wm_taskbar_created)
+            })
+            .unwrap_or(false)
+    });
+    if is_taskbar_created {
+        with_app(|app| {
+            let tip = format_tooltip(&app.audio);
+            app.tray.add(&tip);
+        });
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TIMER if wparam.0 == UPDATE_TIMER => {
+            let _ = KillTimer(hwnd, UPDATE_TIMER);
+            if let Some(repaint) = with_app(|app| {
+                if !app.config.auto_check_updates { return false; }
+                let _ = SetTimer(hwnd, UPDATE_TIMER, 3_600_000, None);
+                app.updater.check(hwnd, &mut app.panel.update_status, false)
+            }) {
+                if repaint && panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
+            }
+            LRESULT(0)
+        }
+        updater::WM_UPDATE_READY => {
+            let changed = with_app(|app| app.updater.finish(hwnd, &mut app.panel.update_status, app.config.auto_download_updates));
+            if changed == Some(true) && panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TRAY_PIN_TIMER => {
+            with_app(|app| app.tray.retry_pin());
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PAINT_RETRY_TIMER => {
+            let _ = KillTimer(hwnd, PAINT_RETRY_TIMER);
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = InvalidateRect(hwnd, None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == BACKDROP_REFRESH_TIMER => {
+            let _ = KillTimer(hwnd, BACKDROP_REFRESH_TIMER);
+            if !panel_is_open(hwnd) { return LRESULT(0) }
+            if with_app(|app| app.panel.needs_backdrop_refresh()) == Some(true) {
+                let appearance = with_app(|app| {
+                    std::mem::take(&mut app.backdrop_refresh_pending).then(|| app.panel.prepare_appearance(&app.config))
+                }).flatten();
+                if let Some(appearance) = appearance {
+                    // The tray flyout may still own activation while its notification is delivered.
+                    // Refresh the visible DWM frame after that notification has returned.
+                    let has_backdrop = apply_window_appearance(hwnd, appearance);
+                    with_app(|app| app.panel.set_backdrop(appearance.material, has_backdrop));
+                    if has_backdrop {
+                        let _ = SetTimer(hwnd, BACKDROP_REFRESH_TIMER, BACKDROP_FINAL_REFRESH_MS, None);
+                    }
+                } else {
+                    with_app(|app| app.panel.refresh_backdrop_surface());
+                }
+                let _ = DwmFlush();
+                let _ = RedrawWindow(hwnd, None, None, RDW_FRAME | RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == MIXER_REFRESH_TIMER => {
+            if panel_is_open(hwnd) {
+                if let Some(actions) = with_app(|app| {
+                    if !app.panel.mixer_visible() || app.mixer_drag.is_some() || app.panel.drag_volume.is_some() {
+                        return UiActions::default();
+                    }
+                    let previous = app.panel.mixer_rows.len();
+                    let changed = app.refresh_mixer();
+                    let resize = (previous != app.panel.mixer_rows.len())
+                        .then(|| (app.compute_panel_layout(), false));
+                    UiActions { resize, repaint: changed, ..Default::default() }
+                }) {
+                    run_actions(hwnd, actions);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let painted = with_app(|app| {
+                let devices = app.audio.devices_for(app.panel.active_tab);
+                let vol = app.audio.volume_for(app.panel.active_tab);
+                app.panel.render(devices, &vol, &app.config)
+            });
+            let _ = EndPaint(hwnd, &ps);
+            if painted == Some(true) {
+                let _ = KillTimer(hwnd, PAINT_RETRY_TIMER);
+                with_app(|app| app.paint_retries = 0);
+            } else if IsWindowVisible(hwnd).as_bool() {
+                let retry = with_app(|app| {
+                    if app.paint_retries == MAX_PAINT_RETRIES {
+                        return false;
+                    }
+                    app.paint_retries += 1;
+                    true
+                });
+                if retry == Some(true) {
+                    // The D2D target may be lost as the DWM frame is being replaced.
+                    let _ = SetTimer(hwnd, PAINT_RETRY_TIMER, 16, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_FRAME | WM_TIMER if msg == WM_APP_FRAME || wparam.0 == FRAME_FALLBACK_TIMER => {
+            if msg == WM_APP_FRAME && !FRAME_CLOCK.with_borrow(|clock| clock.accept(wparam.0)) {
+                return LRESULT(0);
+            }
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let actions = with_app(|app| {
+                if !visible {
+                    app.audio.stop_mic_monitor();
+                    return UiActions {
+                        stop_anim: true,
+                        ..Default::default()
+                    };
+                }
+                let raw_mic = if app.panel.is_mic_live_active() {
+                    app.audio.poll_mic_peak()
+                } else {
+                    0.0
+                };
+                if app.last_drag_write.elapsed() >= DRAG_WRITE_INTERVAL {
+                    if let Some(level) = app.panel.drag_volume {
+                        app.write_drag_volume(level);
+                    }
+                    app.write_mixer_drag();
+                }
+                let devices = app.audio.devices_for(app.panel.active_tab);
+                let vol = app.audio.volume_for(app.panel.active_tab);
+                let (needs_repaint, keep_running) =
+                    app.panel.tick_animations(devices, &vol, &app.config, raw_mic);
+                let (layout, page_animated) = app.panel.advance_page_transition();
+                UiActions {
+                    resize: layout.map(|layout| (layout, false)),
+                    repaint: needs_repaint || page_animated,
+                    stop_anim: !keep_running && !page_animated && app.panel.drag_volume.is_none() && app.mixer_drag.is_none(),
+                    ..Default::default()
+                }
+            });
+            if let Some(a) = actions {
+                let repaint = a.repaint;
+                run_actions(hwnd, a);
+                if repaint {
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            let actions = match event {
+                WM_LBUTTONUP => with_app(|app| app.prepare_toggle_panel()),
+                WM_MBUTTONUP => with_app(|app| app.prepare_cycle_next()),
+                WM_RBUTTONUP => with_app(|app| {
+                    let mut a = app.prepare_hide_panel();
+                    app.audio.refresh();
+                    let visible: Vec<AudioDevice> = app
+                        .audio
+                        .playback_devices
+                        .iter()
+                        .filter(|d| !app.config.is_hidden(&d.id))
+                        .cloned()
+                        .collect();
+                    a.context_menu = Some((
+                        visible,
+                        app.config.sync_communications,
+                        is_autostart_enabled(),
+                        app.config.theme_mode,
+                    ));
+                    a
+                }),
+                _ => None,
+            };
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = (wparam.0 & 0xFFFF) as usize;
+            let actions = with_app(|app| match cmd {
+                CMD_OPEN_PANEL => app.prepare_open_panel(),
+                CMD_CYCLE_NEXT => app.prepare_cycle_next(),
+                CMD_CYCLE_THEME => {
+                    let next = app.config.theme_mode.next();
+                    app.config.theme_mode = next;
+                    app.config.save();
+                    if IsWindowVisible(hwnd).as_bool() {
+                        UiActions {
+                            appearance: Some(app.panel.prepare_appearance(&app.config)),
+                            start_anim: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        UiActions::default()
+                    }
+                }
+                CMD_TOGGLE_SYNC_COMM => {
+                    app.config.sync_communications = !app.config.sync_communications;
+                    app.config.save();
+                    UiActions::default()
+                }
+                CMD_TOGGLE_AUTOSTART => {
+                    let cur = is_autostart_enabled();
+                    let _ = set_autostart_enabled(!cur);
+                    UiActions::default()
+                }
+                CMD_EXIT => UiActions {
+                    stop_anim: true,
+                    destroy_window: true,
+                    ..Default::default()
+                },
+                id if id >= CMD_DEVICE_BASE => {
+                    let idx = id - CMD_DEVICE_BASE;
+                    let dev_id = app
+                        .audio
+                        .playback_devices
+                        .iter()
+                        .filter(|d| !app.config.is_hidden(&d.id))
+                        .nth(idx)
+                        .map(|d| d.id.clone());
+                    if let Some(dev_id) = dev_id {
+                        let sync = app.config.sync_communications;
+                        app.audio.set_default_device(&dev_id, sync);
+                        app.refresh_tray();
+                    }
+                    UiActions::default()
+                }
+                _ => UiActions::default(),
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            let actions = with_app(|app| {
+                if app.panel.recording_hotkey.is_some() {
+                    return UiActions::default();
+                }
+                match HotkeyAction::ALL.into_iter().find(|&action| action as i32 == id) {
+                    Some(HotkeyAction::Cycle) => return app.prepare_cycle_next(),
+                    Some(HotkeyAction::Panel) => return app.prepare_toggle_panel(),
+                    Some(HotkeyAction::VolumeUp) => return app.adjust_volume_hotkey(VOLUME_HOTKEY_STEP),
+                    Some(HotkeyAction::VolumeDown) => return app.adjust_volume_hotkey(-VOLUME_HOTKEY_STEP),
+                    Some(HotkeyAction::PreviousTrack) => app.media.skip(TrackDirection::Previous),
+                    Some(HotkeyAction::NextTrack) => app.media.skip(TrackDirection::Next),
+                    None => {}
+                }
+                UiActions::default()
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_APP_AUDIO_CHANGED => {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let actions = with_app(|app| {
+                let release_capture = app.finish_drags();
+                app.audio.refresh();
+                if visible && app.panel.mixer_visible() {
+                    app.refresh_mixer();
+                }
+                app.sync_mic_monitor(visible);
+                app.refresh_tray();
+                if visible {
+                    UiActions {
+                        resize: Some((app.compute_panel_layout(), false)),
+                        release_capture,
+                        start_anim: true,
+                        repaint: true,
+                        ..Default::default()
+                    }
+                } else {
+                    UiActions::default()
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHOW_PANEL => {
+            if panel_is_open(hwnd) {
+                activate_panel(hwnd);
+                return LRESULT(1);
+            }
+            if let Some(a) = with_app(|app| app.prepare_open_panel()) {
+                run_actions(hwnd, a);
+            }
+            LRESULT(panel_is_open(hwnd) as isize)
+        }
+        theme::WM_APP_THEME_CHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE
+        | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            let actions = with_app(|app| {
+                app.refresh_tray();
+                if visible {
+                    UiActions {
+                        resize: Some((app.compute_panel_layout(), false)),
+                        appearance: Some(app.panel.prepare_appearance(&app.config)),
+                        ..Default::default()
+                    }
+                } else {
+                    UiActions::default()
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if let Some(a) = with_app(|app| UiActions {
+                resize: Some((app.compute_panel_layout(), false)),
+                repaint: true,
+                ..Default::default()
+            }) {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if IsWindowVisible(hwnd).as_bool() {
+                if let Some(actions) = with_app(|app| UiActions {
+                    resize: Some((app.compute_panel_layout(), false)),
+                    stop_anim: true,
+                    start_anim: true,
+                    repaint: true,
+                    ..Default::default()
+                }) {
+                    run_actions(hwnd, actions);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            FRAME_CLOCK.with_borrow_mut(|clock| {
+                if clock.is_running() {
+                    clock.start(hwnd);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if state == WA_INACTIVE && IsWindowVisible(hwnd).as_bool() {
+                if let Some(a) = with_app(|app| {
+                    app.last_deactivate = Some(Instant::now());
+                    app.prepare_hide_panel()
+                }) {
+                    run_actions(hwnd, a);
+                }
+            } else if state != WA_INACTIVE && with_app(|app| {
+                let has_backdrop = app.panel.needs_backdrop_refresh();
+                app.backdrop_refresh_pending |= has_backdrop;
+                has_backdrop
+            }) == Some(true) {
+                let _ = SetTimer(hwnd, BACKDROP_REFRESH_TIMER, BACKDROP_REFRESH_MS, None);
+            }
+            result
+        }
+        WM_MOUSEMOVE => {
+            let (x_px, y_px) = lparam_xy(lparam);
+            let actions = with_app(|app| {
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    app.tracking_mouse = true;
+                }
+                let scale = app.panel.scale();
+                let x_dip = x_px / scale;
+                let y_dip = y_px / scale;
+                if app.mixer_drag.is_some() {
+                    app.update_mixer_drag(x_dip);
+                    UiActions { repaint: true, ..Default::default() }
+                } else if app.panel.drag_volume.is_some() {
+                    app.panel.drag_volume = Some(app.panel.volume_from_x(x_dip));
+                    UiActions::default()
+                } else {
+                    let hit = app.panel.hit_test(x_dip, y_dip);
+                    if hit != app.panel.hover_target {
+                        let involves_slider = hit == HitTarget::VolumeSlider
+                            || app.panel.hover_target == HitTarget::VolumeSlider;
+                        app.panel.hover_target = hit;
+                        UiActions {
+                            start_anim: involves_slider,
+                            repaint: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        UiActions::default()
+                    }
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let actions = with_app(|app| {
+                app.tracking_mouse = false;
+                if app.panel.drag_volume.is_none() && app.mixer_drag.is_none() && app.panel.hover_target != HitTarget::None {
+                    let was_slider = app.panel.hover_target == HitTarget::VolumeSlider;
+                    app.panel.hover_target = HitTarget::None;
+                    UiActions {
+                        start_anim: was_slider,
+                        repaint: true,
+                        ..Default::default()
+                    }
+                } else {
+                    UiActions::default()
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x_px, y_px) = lparam_xy(lparam);
+            let actions = with_app(|app| {
+                let scale = app.panel.scale();
+                app.handle_click(x_px / scale, y_px / scale)
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let actions = with_app(|app| {
+                let master_drag = app.panel.drag_volume.is_some();
+                if msg == WM_LBUTTONUP {
+                    let (x_px, _) = lparam_xy(lparam);
+                    let x = x_px / app.panel.scale();
+                    if master_drag {
+                        app.panel.drag_volume = Some(app.panel.volume_from_x(x));
+                    }
+                    app.update_mixer_drag(x);
+                }
+                if app.finish_drags() {
+                    UiActions {
+                        release_capture: msg == WM_LBUTTONUP,
+                        preview_volume: master_drag && msg == WM_LBUTTONUP
+                            && app.audio.playback_volume.level > 0.001
+                            && !app.audio.playback_volume.muted,
+                        start_anim: true,
+                        repaint: true,
+                        ..Default::default()
+                    }
+                } else {
+                    UiActions::default()
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let actions = with_app(|app| {
+                if app.panel.show_settings || app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || delta == 0 {
+                    return UiActions::default();
+                }
+                if matches!(app.panel.hover_target, HitTarget::MixerArea | HitTarget::MixerSlider(_) | HitTarget::MixerScroll(_)) {
+                    return UiActions { repaint: app.panel.scroll_mixer(delta < 0), ..Default::default() };
+                }
+                if app.panel.active_tab == AudioTab::Playback
+                    && matches!(
+                        app.panel.hover_target,
+                        HitTarget::VolumeSlider | HitTarget::MuteButton
+                    )
+                {
+                    let step = if delta > 0 { 0.04 } else { -0.04 };
+                    app.adjust_system_volume(step)
+                } else {
+                    let total = app
+                        .panel
+                        .visible_devices(
+                            app.audio.devices_for(app.panel.active_tab),
+                            &app.config,
+                        )
+                        .len();
+                    if delta < 0 && app.panel.scroll_offset + app.panel.visible_device_rows < total {
+                        app.panel.scroll_offset += 1;
+                        app.panel.reset_active_row_anim();
+                        UiActions {
+                            repaint: true,
+                            ..Default::default()
+                        }
+                    } else if delta > 0 && app.panel.scroll_offset > 0 {
+                        app.panel.scroll_offset -= 1;
+                        app.panel.reset_active_row_anim();
+                        UiActions {
+                            repaint: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        UiActions::default()
+                    }
+                }
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wparam.0 as u32;
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let repeat = pressed && (lparam.0 & (1 << 30) != 0);
+            if let Some(a) = with_app(|app| {
+                if let Some(actions) = app.handle_recording_key(vk, pressed, repeat) {
+                    return Some(actions);
+                }
+                if !pressed {
+                    return None;
+                }
+                let release_capture = app.finish_drags();
+                let mut actions = app.handle_key(vk);
+                actions.release_capture |= release_capture;
+                actions.repaint |= release_capture;
+                actions.start_anim |= release_capture && !actions.hide_panel;
+                Some(actions)
+            }).flatten() {
+                run_actions(hwnd, a);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            FRAME_CLOCK.with_borrow_mut(FrameClock::stop);
+            let _ = KillTimer(hwnd, PAINT_RETRY_TIMER);
+            let _ = KillTimer(hwnd, BACKDROP_REFRESH_TIMER);
+            let _ = KillTimer(hwnd, MIXER_REFRESH_TIMER);
+            let _ = KillTimer(hwnd, UPDATE_TIMER);
+            unregister_hotkeys(hwnd);
+            with_app(|app| {
+                app.finish_drags();
+                app.audio.stop_mic_monitor();
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

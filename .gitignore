@@ -1,0 +1,5 @@
+/target/
+/config.json
+/.qas_write_probe
+/QuickAudioSwitcher.exe*
+/.cargo/config.toml

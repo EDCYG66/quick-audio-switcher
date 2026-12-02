@@ -1,0 +1,3061 @@
+use crate::audio::{AudioDevice, AudioTab, DeviceKind, VolumeState};
+use crate::config::{is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, PopupKind, ThemeMode};
+use crate::display;
+use crate::mixer::{MixerRow, ICON_PX};
+use crate::theme::{
+    create_window_target, lerp_color, supports_window_materials, transparency_enabled, ui_font_family,
+    wallpaper_surface, ThemeColors, WindowAppearance,
+};
+use crate::wallpaper::WallpaperTint;
+use crate::updater::{self, Status as UpdateStatus};
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{BOOL, E_FAIL, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION,
+    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
+
+pub const PANEL_WIDTH_DIP: f32 = 348.0;
+const HEADER_H: f32 = 48.0;
+const BANNER_H: f32 = 28.0;
+const ROW_H: f32 = 50.0;
+const ROW_GAP: f32 = 4.0;
+const LIST_PAD_TOP: f32 = 4.0;
+const LIST_PAD_BOTTOM: f32 = 8.0;
+const VOLUME_H: f32 = 54.0;
+const MAX_VISIBLE_ROWS: usize = 6;
+const MIXER_HEADER_H: f32 = 36.0;
+const MIXER_ROW_H: f32 = 42.0;
+const MIXER_PADDING: f32 = 8.0;
+pub(crate) const MAX_MIXER_ROWS: usize = 4;
+const SETTINGS_BODY_H: f32 = 350.0;
+const VOLUME_SETTINGS_H: f32 = 86.0;
+const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
+const PAGE_TRANSITION_DURATION: Duration = Duration::from_millis(200);
+const PAGE_SLIDE_DIP: f32 = 8.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitTarget {
+    None,
+    TabPlayback,
+    TabCapture,
+    BtnHome,
+    BtnManageHidden,
+    BtnSettings,
+    DeviceRow(String),
+    DeviceHideToggle(String),
+    MuteButton,
+    VolumeSlider,
+    ToggleMixer,
+    MixerArea,
+    MixerScroll(bool),
+    MixerSlider(String),
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark,
+    MaterialPicker,
+    MaterialChoice(BackgroundMaterial),
+    SettingSyncComm,
+    SettingAutostart,
+    SettingShowOsd,
+    SettingShowVolumeOsd,
+    SettingMoveVolumeOsd,
+    PopupDuration(PopupKind, bool),
+    SettingPinTray,
+    OpenTraySettings,
+    SettingsPage(SettingsPage),
+    AutoCheckUpdates,
+    AutoDownloadUpdates,
+    CheckForUpdates,
+    DownloadUpdate,
+    OpenUpdateFolder,
+    OpenProject,
+    OpenReleases,
+    SettingHotkey(HotkeyAction),
+    SettingExitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Hotkeys,
+    Updates,
+    About,
+}
+
+impl SettingsPage {
+    const TABS: [(Self, &'static str); 4] = [
+        (Self::General, "通用"), (Self::Hotkeys, "快捷键"),
+        (Self::Updates, "更新"), (Self::About, "关于"),
+    ];
+
+    fn index(self) -> f32 { self as u8 as f32 }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HitBox {
+    rect: D2D_RECT_F,
+    target: HitTarget,
+}
+
+pub(crate) fn hit_target(hitboxes: &[HitBox], x: f32, y: f32) -> HitTarget {
+    hitboxes.iter().rev().find(|hit| point_in_rect(x, y, hit.rect))
+        .map_or(HitTarget::None, |hit| hit.target.clone())
+}
+
+pub(crate) struct MixerLayout<'a> {
+    pub top: f32,
+    pub width: f32,
+    pub rows: &'a [MixerRow],
+    pub scroll: usize,
+    pub visible: usize,
+}
+
+impl MixerLayout<'_> {
+    pub(crate) fn height(row_count: usize, visible: usize) -> f32 {
+        MIXER_HEADER_H + MIXER_PADDING + row_count.clamp(1, visible) as f32 * MIXER_ROW_H
+    }
+
+    fn bottom(&self) -> f32 {
+        self.top + Self::height(self.rows.len(), self.visible)
+    }
+
+    fn track_left(&self) -> f32 { Self::slider_left(self.width) }
+    fn track_right(&self) -> f32 { self.width - 64.0 }
+
+    fn slider_left(width: f32) -> f32 { (width * 151.0 / PANEL_WIDTH_DIP).round() }
+
+    pub(crate) fn volume_from_x(width: f32, x: f32) -> f32 {
+        let left = Self::slider_left(width);
+        ((x - left) / (width - 64.0 - left)).clamp(0.0, 1.0)
+    }
+}
+
+struct PageTransition {
+    visual: Option<(ID2D1Bitmap, ID2D1Layer)>,
+    started: Instant,
+    from_height: f32,
+    progress: f32,
+}
+
+pub(crate) struct PanelBrushes {
+    surface: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    active: ID2D1SolidColorBrush,
+    border: ID2D1SolidColorBrush,
+    divider: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+    sub: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    selection_text: ID2D1SolidColorBrush,
+    track: ID2D1SolidColorBrush,
+    thumb_outer: ID2D1SolidColorBrush,
+    danger: ID2D1SolidColorBrush,
+}
+
+impl PanelBrushes {
+    pub(crate) fn new(rt: &ID2D1RenderTarget, theme: ThemeColors) -> windows::core::Result<Self> {
+        unsafe {
+            Ok(Self {
+                surface: rt.CreateSolidColorBrush(&theme.surface, None)?,
+                hover: rt.CreateSolidColorBrush(&theme.surface_hover, None)?,
+                active: rt.CreateSolidColorBrush(&theme.surface_active, None)?,
+                border: rt.CreateSolidColorBrush(&theme.card_border, None)?,
+                divider: rt.CreateSolidColorBrush(&theme.divider, None)?,
+                text: rt.CreateSolidColorBrush(&theme.text_primary, None)?,
+                sub: rt.CreateSolidColorBrush(&theme.text_secondary, None)?,
+                muted: rt.CreateSolidColorBrush(&theme.text_muted, None)?,
+                accent: rt.CreateSolidColorBrush(&theme.accent, None)?,
+                selection_text: rt.CreateSolidColorBrush(&theme.selection_text, None)?,
+                track: rt.CreateSolidColorBrush(&theme.slider_track, None)?,
+                thumb_outer: rt.CreateSolidColorBrush(&theme.slider_thumb_outer, None)?,
+                danger: rt.CreateSolidColorBrush(&theme.danger, None)?,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AnimState {
+    /// 0.0 = Playback, 1.0 = Capture
+    tab_pill_x: f32,
+    /// Smooth Y top position of active device highlight & accent indicator
+    active_row_y: Option<f32>,
+    /// Smoothly interpolated displayed volume level (0.0..=1.0)
+    vol_display: f32,
+    /// Smooth slider thumb hover/drag state (0.0 = idle, 1.0 = hover, 2.0 = drag)
+    thumb_hover_t: f32,
+    thumb_drag_t: f32,
+    /// 0.0 = System, 1.0 = Light, 2.0 = Dark
+    theme_pill_x: f32,
+    /// Smooth toggle switch positions (0.0 = OFF, 1.0 = ON)
+    toggle_sync_t: f32,
+    toggle_auto_t: f32,
+    toggle_osd_t: f32,
+    toggle_volume_osd_t: f32,
+    toggle_pin_t: f32,
+    /// Real-time microphone level meter (0.0..=1.0)
+    mic_level: f32,
+    /// Floating peak-hold dot for mic meter (0.0..=1.0)
+    mic_peak_hold: f32,
+    mic_peak_hold_timer: f32,
+    last_tick: Option<Instant>,
+}
+
+impl Default for AnimState {
+    fn default() -> Self {
+        Self {
+            tab_pill_x: 0.0,
+            active_row_y: None,
+            vol_display: 0.0,
+            thumb_hover_t: 0.0,
+            thumb_drag_t: 0.0,
+            theme_pill_x: 0.0,
+            toggle_sync_t: 1.0,
+            toggle_auto_t: 0.0,
+            toggle_osd_t: 1.0,
+            toggle_volume_osd_t: 1.0,
+            toggle_pin_t: 1.0,
+            mic_level: 0.0,
+            mic_peak_hold: 0.0,
+            mic_peak_hold_timer: 0.0,
+            last_tick: None,
+        }
+    }
+}
+
+pub struct PanelView {
+    pub hwnd: HWND,
+    d2d_factory: ID2D1Factory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    has_backdrop: bool,
+    supports_materials: bool,
+    theme: ThemeColors,
+    wallpaper: WallpaperTint,
+    wallpaper_background: Option<D2D1_COLOR_F>,
+    eye_outline: ID2D1PathGeometry,
+    anchor_monitor: HMONITOR,
+    font_tab: IDWriteTextFormat,
+    font_title: IDWriteTextFormat,
+    font_title_bold: IDWriteTextFormat,
+    font_sub: IDWriteTextFormat,
+    font_sub_center: IDWriteTextFormat,
+    font_pct: IDWriteTextFormat,
+
+    pub active_tab: AudioTab,
+    pub manage_hidden: bool,
+    pub show_settings: bool,
+    pub settings_page: SettingsPage,
+    pub update_status: UpdateStatus,
+    pub supports_tray_pin: bool,
+    pub material_menu_open: bool,
+    pub recording_hotkey: Option<HotkeyAction>,
+    pub hotkey_error: Option<&'static str>,
+    pub hotkey_preview: Option<HotkeySpec>,
+    pub scroll_offset: usize,
+    pub selected_index: Option<usize>,
+    pub hover_target: HitTarget,
+    pub drag_volume: Option<f32>,
+    pub mixer_open: bool,
+    pub mixer_rows: Vec<MixerRow>,
+    mixer_scroll: usize,
+    mixer_visible_rows: usize,
+    pub visible_device_rows: usize,
+    pub slider_rect: D2D_RECT_F,
+    hitboxes: Vec<HitBox>,
+    current_height_dip: f32,
+    displayed_height_dip: f32,
+    page_transition: Option<PageTransition>,
+    anim: AnimState,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowLayout {
+    pub x: i32,
+    pub y: i32,
+    pub w_px: i32,
+    pub h_px: i32,
+    pub dpi: f32,
+}
+
+fn exp_smooth(cur: &mut f32, target: f32, speed: f32, dt: f32, eps: f32) -> bool {
+    let diff = target - *cur;
+    if diff.abs() <= eps {
+        let changed = (*cur - target).abs() > f32::EPSILON;
+        *cur = target;
+        return changed;
+    }
+    let alpha = 1.0 - (-speed * dt).exp();
+    *cur += diff * alpha;
+    true
+}
+
+impl PanelView {
+    pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
+        unsafe {
+            let round = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &round as *const _ as *const c_void,
+                std::mem::size_of_val(&round) as u32,
+            );
+
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let eye_outline = create_eye_outline(&d2d_factory)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let family = ui_font_family(&dwrite);
+
+            let font_tab = make_font(
+                &dwrite,
+                family,
+                12.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+            )?;
+            let font_title = make_font(
+                &dwrite,
+                family,
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let font_title_bold = make_font(
+                &dwrite,
+                family,
+                13.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let font_sub = make_font(
+                &dwrite,
+                family,
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                true,
+            )?;
+            let font_sub_center = make_font(
+                &dwrite,
+                family,
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                true,
+            )?;
+            let font_pct = make_font(
+                &dwrite,
+                family,
+                12.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                false,
+            )?;
+
+            Ok(Self {
+                hwnd,
+                d2d_factory,
+                rt: None,
+                has_backdrop: false,
+                supports_materials: false,
+                theme: ThemeColors::for_mode(ThemeMode::System),
+                wallpaper: WallpaperTint::default(),
+                wallpaper_background: None,
+                eye_outline,
+                anchor_monitor: HMONITOR::default(),
+                font_tab,
+                font_title,
+                font_title_bold,
+                font_sub,
+                font_sub_center,
+                font_pct,
+                active_tab: AudioTab::Playback,
+                manage_hidden: false,
+                show_settings: false,
+                settings_page: SettingsPage::General,
+                update_status: UpdateStatus::Idle,
+                supports_tray_pin: false,
+                material_menu_open: false,
+                recording_hotkey: None,
+                hotkey_error: None,
+                hotkey_preview: None,
+                scroll_offset: 0,
+                selected_index: None,
+                hover_target: HitTarget::None,
+                drag_volume: None,
+                mixer_open: false,
+                mixer_rows: Vec::new(),
+                mixer_scroll: 0,
+                mixer_visible_rows: MAX_MIXER_ROWS,
+                visible_device_rows: MAX_VISIBLE_ROWS,
+                slider_rect: D2D_RECT_F::default(),
+                hitboxes: Vec::new(),
+                current_height_dip: 260.0,
+                displayed_height_dip: 260.0,
+                page_transition: None,
+                anim: AnimState::default(),
+            })
+        }
+    }
+
+    pub fn release_gpu(&mut self) {
+        self.rt = None;
+        self.page_transition = None;
+        self.anim.last_tick = None;
+        self.anim.mic_level = 0.0;
+        self.anim.mic_peak_hold = 0.0;
+        self.anim.mic_peak_hold_timer = 0.0;
+    }
+
+    pub fn begin_animation(&mut self) {
+        self.anim.last_tick.get_or_insert_with(Instant::now);
+    }
+
+    pub fn anchor_on_pointer_display(&mut self) {
+        self.anchor_monitor = display::monitor_at_pointer();
+    }
+
+    pub fn is_mic_live_active(&self) -> bool {
+        !self.show_settings && self.active_tab == AudioTab::Capture
+    }
+
+    pub fn reset_active_row_anim(&mut self) {
+        self.anim.active_row_y = None;
+    }
+
+    fn selected_tab(&self) -> f32 {
+        if self.show_settings {
+            self.settings_page.index()
+        } else {
+            u8::from(self.active_tab == AudioTab::Capture) as f32
+        }
+    }
+
+    /// Snap animations immediately when opening the panel fresh so values don't jump from 0.
+    pub fn snap_animations(&mut self, all_devices: &[AudioDevice], volume: &VolumeState, cfg: &AppConfig) {
+        self.anim.tab_pill_x = self.selected_tab();
+        self.anim.vol_display = if volume.available {
+            volume.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.anim.thumb_hover_t = 0.0;
+        self.anim.thumb_drag_t = 0.0;
+        self.anim.theme_pill_x = cfg.theme_mode.index() as f32;
+        self.anim.toggle_sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
+        self.anim.toggle_auto_t = if is_autostart_enabled() { 1.0 } else { 0.0 };
+        self.anim.toggle_osd_t = if cfg.show_osd { 1.0 } else { 0.0 };
+        self.anim.toggle_volume_osd_t = u8::from(cfg.show_volume_osd) as f32;
+        self.anim.toggle_pin_t = u8::from(cfg.pin_tray_icon) as f32;
+        self.anim.mic_level = 0.0;
+        self.anim.mic_peak_hold = 0.0;
+        self.anim.mic_peak_hold_timer = 0.0;
+        self.anim.active_row_y = self.target_active_row_y(all_devices, cfg);
+        self.anim.last_tick = Some(Instant::now());
+    }
+
+    fn target_active_row_y(&self, all_devices: &[AudioDevice], cfg: &AppConfig) -> Option<f32> {
+        let visible = self.visible_devices(all_devices, cfg);
+        let base_y = HEADER_H
+            + if self.manage_hidden { BANNER_H } else { 0.0 }
+            + LIST_PAD_TOP;
+        for (local_i, dev) in visible.iter().skip(self.scroll_offset).take(self.visible_device_rows).enumerate() {
+            if dev.is_default {
+                return Some(base_y + local_i as f32 * (ROW_H + ROW_GAP));
+            }
+        }
+        None
+    }
+
+    /// Advance all damped UI animations and live mic meter.
+    /// Returns `(needs_repaint, keep_timer_running)`.
+    pub fn tick_animations(
+        &mut self,
+        all_devices: &[AudioDevice],
+        volume: &VolumeState,
+        cfg: &AppConfig,
+        raw_mic_peak: f32,
+    ) -> (bool, bool) {
+        let now = Instant::now();
+        let dt = self
+            .anim
+            .last_tick
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        self.anim.last_tick = Some(now);
+
+        let mut active = false;
+
+        // 1. Header tab segmented pill
+        let tab_target = self.selected_tab();
+        active |= exp_smooth(&mut self.anim.tab_pill_x, tab_target, 18.0, dt, 0.002);
+
+        // 2. Active device highlight & left accent indicator slide
+        let target_row_y = self.target_active_row_y(all_devices, cfg);
+        match (self.anim.active_row_y, target_row_y) {
+            (Some(mut cur_y), Some(ty)) => {
+                if exp_smooth(&mut cur_y, ty, 20.0, dt, 0.25) {
+                    active = true;
+                }
+                self.anim.active_row_y = Some(cur_y);
+            }
+            (None, Some(ty)) => {
+                self.anim.active_row_y = Some(ty);
+            }
+            (_, None) => {
+                self.anim.active_row_y = None;
+            }
+        }
+
+        // 3. Volume slider smooth interpolation + thumb scale
+        let vol_target = if volume.available {
+            volume.level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(level) = self.drag_volume {
+            active |= self.anim.vol_display != level;
+            self.anim.vol_display = level;
+        } else {
+            active |= exp_smooth(&mut self.anim.vol_display, vol_target, 20.0, dt, 0.0015);
+        }
+
+        let hover_target = if self.drag_volume.is_some() || self.hover_target == HitTarget::VolumeSlider {
+            1.0
+        } else {
+            0.0
+        };
+        active |= exp_smooth(&mut self.anim.thumb_hover_t, hover_target, 20.0, dt, 0.005);
+
+        let drag_target = if self.drag_volume.is_some() { 1.0 } else { 0.0 };
+        active |= exp_smooth(&mut self.anim.thumb_drag_t, drag_target, 22.0, dt, 0.005);
+
+        // 4. Settings 3-mode theme pill & toggle switches
+        let theme_target = cfg.theme_mode.index() as f32;
+        active |= exp_smooth(&mut self.anim.theme_pill_x, theme_target, 18.0, dt, 0.002);
+
+        if self.show_settings && self.settings_page == SettingsPage::General {
+            let sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
+            let auto_t = if is_autostart_enabled() { 1.0 } else { 0.0 };
+            let osd_t = if cfg.show_osd { 1.0 } else { 0.0 };
+            let volume_osd_t = u8::from(cfg.show_volume_osd) as f32;
+            let pin_t = u8::from(cfg.pin_tray_icon) as f32;
+            active |= exp_smooth(&mut self.anim.toggle_sync_t, sync_t, 20.0, dt, 0.004);
+            active |= exp_smooth(&mut self.anim.toggle_auto_t, auto_t, 20.0, dt, 0.004);
+            active |= exp_smooth(&mut self.anim.toggle_osd_t, osd_t, 20.0, dt, 0.004);
+            active |= exp_smooth(&mut self.anim.toggle_volume_osd_t, volume_osd_t, 20.0, dt, 0.004);
+            active |= exp_smooth(&mut self.anim.toggle_pin_t, pin_t, 20.0, dt, 0.004);
+        }
+
+        // 5. Live microphone level meter (fast attack + smooth decay + peak hold)
+        let mic_live = self.is_mic_live_active();
+        let mut mic_changed = false;
+        if mic_live {
+            let target_peak = if volume.muted || !volume.available {
+                0.0
+            } else {
+                raw_mic_peak.clamp(0.0, 1.0)
+            };
+            let prev_lvl = self.anim.mic_level;
+            let prev_hold = self.anim.mic_peak_hold;
+
+            if target_peak >= self.anim.mic_level {
+                // Fast responsive attack
+                let a = 1.0 - (-34.0 * dt).exp();
+                self.anim.mic_level += (target_peak - self.anim.mic_level) * a;
+            } else {
+                // Smooth natural decay
+                let a = 1.0 - (-10.5 * dt).exp();
+                self.anim.mic_level += (target_peak - self.anim.mic_level) * a;
+                if self.anim.mic_level < 0.003 {
+                    self.anim.mic_level = 0.0;
+                }
+            }
+
+            if self.anim.mic_level >= self.anim.mic_peak_hold {
+                self.anim.mic_peak_hold = self.anim.mic_level;
+                self.anim.mic_peak_hold_timer = 0.42;
+            } else if self.anim.mic_peak_hold_timer > 0.0 {
+                self.anim.mic_peak_hold_timer -= dt;
+            } else {
+                self.anim.mic_peak_hold = (self.anim.mic_peak_hold - 0.55 * dt).max(0.0);
+            }
+
+            mic_changed = (self.anim.mic_level - prev_lvl).abs() > 0.001
+                || (self.anim.mic_peak_hold - prev_hold).abs() > 0.001;
+        }
+
+        let needs_repaint = active || mic_changed;
+        let keep_running = active || mic_live;
+        if !keep_running {
+            self.anim.last_tick = None;
+        }
+        (needs_repaint, keep_running)
+    }
+
+    pub fn dpi(&self) -> f32 {
+        display::window_dpi(self.hwnd)
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.dpi() / 96.0
+    }
+
+    pub fn visible_devices<'a>(
+        &self,
+        all: &'a [AudioDevice],
+        cfg: &AppConfig,
+    ) -> Vec<&'a AudioDevice> {
+        if self.manage_hidden {
+            all.iter().collect()
+        } else {
+            all.iter().filter(|d| !cfg.is_hidden(&d.id)).collect()
+        }
+    }
+
+    fn device_height_dip(&self, rows: usize) -> f32 {
+        let banner = if self.manage_hidden { BANNER_H } else { 0.0 };
+        HEADER_H + banner + LIST_PAD_TOP + rows as f32 * ROW_H
+            + (rows.saturating_sub(1)) as f32 * ROW_GAP + LIST_PAD_BOTTOM + VOLUME_H
+    }
+
+    pub fn mixer_visible(&self) -> bool {
+        self.mixer_open && !self.show_settings && self.active_tab == AudioTab::Playback
+    }
+
+    pub fn replace_mixer_rows(&mut self, rows: Vec<MixerRow>) -> bool {
+        if self.mixer_rows == rows { return false }
+        self.mixer_rows = rows;
+        self.mixer_scroll = self.mixer_scroll.min(self.mixer_rows.len().saturating_sub(self.mixer_visible_rows));
+        true
+    }
+
+    pub fn scroll_mixer(&mut self, forward: bool) -> bool {
+        let old = self.mixer_scroll;
+        self.mixer_scroll = if forward {
+            (old + 1).min(self.mixer_rows.len().saturating_sub(self.mixer_visible_rows))
+        } else { old.saturating_sub(1) };
+        old != self.mixer_scroll
+    }
+
+    pub fn update_mixer_level(&mut self, id: &str, x: f32) -> f32 {
+        let level = MixerLayout::volume_from_x(PANEL_WIDTH_DIP, x);
+        if let Some(row) = self.mixer_rows.iter_mut().find(|row| row.id == id) {
+            row.level = level;
+        }
+        level
+    }
+
+    fn mixer_height_dip(&self) -> f32 {
+        if self.mixer_visible() {
+            MixerLayout::height(self.mixer_rows.len(), self.mixer_visible_rows)
+        } else { 0.0 }
+    }
+
+    fn compute_height_dip(&self, device_count: usize) -> f32 {
+        if self.show_settings {
+            return HEADER_H + match self.settings_page {
+                SettingsPage::General => SETTINGS_BODY_H + VOLUME_SETTINGS_H,
+                SettingsPage::Hotkeys => SETTINGS_BODY_H,
+                SettingsPage::Updates => 254.0,
+                SettingsPage::About => 195.0,
+            };
+        }
+        self.device_height_dip(device_count.clamp(1, self.visible_device_rows)) + self.mixer_height_dip()
+    }
+
+    pub fn compute_layout(&mut self, device_count: usize) -> WindowLayout {
+        self.visible_device_rows = MAX_VISIBLE_ROWS;
+        if self.mixer_visible() {
+            let (work, dpi) = display::work_area(self.hwnd, self.anchor_monitor);
+            let available = (work.bottom - work.top) as f32 * 96.0 / dpi - 24.0;
+            while self.visible_device_rows > 1
+                && self.device_height_dip(device_count.clamp(1, self.visible_device_rows))
+                    + MIXER_HEADER_H + MIXER_PADDING + MIXER_ROW_H > available
+            {
+                self.visible_device_rows -= 1;
+            }
+            let base = self.device_height_dip(device_count.clamp(1, self.visible_device_rows));
+            self.mixer_visible_rows = (((available - base - MIXER_HEADER_H - MIXER_PADDING) / MIXER_ROW_H) as usize)
+                .clamp(1, MAX_MIXER_ROWS);
+            self.mixer_scroll = self.mixer_scroll.min(self.mixer_rows.len().saturating_sub(self.mixer_visible_rows));
+        }
+        self.clamp_scroll(device_count);
+        self.current_height_dip = self.compute_height_dip(device_count);
+        if self.page_transition.is_none() {
+            self.displayed_height_dip = self.current_height_dip;
+        }
+        self.layout_for_height(self.displayed_height_dip)
+    }
+
+    fn layout_for_height(&self, height: f32) -> WindowLayout {
+        let (work, dpi) = display::work_area(self.hwnd, self.anchor_monitor);
+        let scale = dpi / 96.0;
+        let w_px = (PANEL_WIDTH_DIP * scale).round() as i32;
+        let h_px = (height * scale).round() as i32;
+
+        let margin = (12.0 * scale).round() as i32;
+        let x = work.right - w_px - margin;
+        let y = work.bottom - h_px - margin;
+
+        WindowLayout {
+            x,
+            y,
+            w_px,
+            h_px,
+            dpi,
+        }
+    }
+
+    pub fn prepare_appearance(&mut self, cfg: &AppConfig) -> WindowAppearance {
+        self.theme = ThemeColors::for_mode(cfg.theme_mode);
+        self.supports_materials = supports_window_materials(self.hwnd);
+        if !self.supports_materials {
+            self.material_menu_open = false;
+        }
+        let material = if self.supports_materials && transparency_enabled() {
+            cfg.background_material
+        } else {
+            BackgroundMaterial::Solid
+        };
+        self.wallpaper_background = if matches!(material, BackgroundMaterial::Mica | BackgroundMaterial::MicaAlt) {
+            // Retain a wallpaper-tinted client background even when the native surface turns neutral.
+            self.wallpaper.color(self.anchor_monitor).map(|rgb| wallpaper_surface(self.theme, material, rgb))
+        } else { None };
+        WindowAppearance {
+            is_dark: self.theme.is_dark,
+            border_color: self.theme.window_border_colorref,
+            material,
+        }
+    }
+
+    pub fn set_backdrop(&mut self, material: BackgroundMaterial, has_backdrop: bool) {
+        // A material change can replace the compositor surface even when alpha mode is unchanged.
+        self.discard_render_target();
+        self.has_backdrop = has_backdrop;
+        if has_backdrop {
+            self.theme = self.theme.with_material(material);
+        }
+    }
+
+    pub fn needs_backdrop_refresh(&self) -> bool {
+        self.has_backdrop && self.wallpaper_background.is_none()
+    }
+
+    pub fn refresh_backdrop_surface(&mut self) {
+        if self.page_transition.is_none() { self.discard_render_target(); }
+    }
+
+    pub fn sync_rt_size(&mut self, layout: WindowLayout) {
+        if let Some(rt) = &self.rt {
+            unsafe {
+                let size = D2D_SIZE_U {
+                    width: layout.w_px.max(1) as u32,
+                    height: layout.h_px.max(1) as u32,
+                };
+                if rt.GetPixelSize() != size && rt.Resize(&size).is_err() {
+                    self.discard_render_target();
+                    return;
+                }
+                rt.SetDpi(layout.dpi, layout.dpi);
+            }
+        }
+    }
+
+    fn discard_render_target(&mut self) {
+        self.rt = None;
+        if let Some(transition) = &mut self.page_transition {
+            transition.visual = None;
+        }
+    }
+
+    pub fn advance_page_transition(&mut self) -> (Option<WindowLayout>, bool) {
+        let Some(transition) = &mut self.page_transition else {
+            return (None, false);
+        };
+        let t = (transition.started.elapsed().as_secs_f32()
+            / PAGE_TRANSITION_DURATION.as_secs_f32()).min(1.0);
+        transition.progress = t * t * (3.0 - 2.0 * t);
+        let height = transition.from_height
+            + (self.current_height_dip - transition.from_height) * transition.progress;
+        let previous_height = std::mem::replace(&mut self.displayed_height_dip, height);
+        if t >= 1.0 {
+            self.page_transition = None;
+        }
+        let layout = (height != previous_height).then(|| self.layout_for_height(height))
+            .filter(|layout| layout.h_px != (previous_height * layout.dpi / 96.0).round() as i32);
+        (layout, true)
+    }
+
+}
+
+/// Apply window position without holding the UI state borrow.
+pub fn apply_window_layout(hwnd: HWND, layout: WindowLayout, activate_flag: bool) {
+    unsafe {
+        let flags = if activate_flag {
+            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+        } else {
+            SWP_NOACTIVATE
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            layout.x,
+            layout.y,
+            layout.w_px,
+            layout.h_px,
+            flags,
+        );
+    }
+}
+
+impl PanelView {
+    pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> HitTarget {
+        hit_target(&self.hitboxes, x_dip, y_dip)
+    }
+
+    pub fn volume_from_x(&self, x_dip: f32) -> f32 {
+        let w = (self.slider_rect.right - self.slider_rect.left).max(1.0);
+        ((x_dip - self.slider_rect.left) / w).clamp(0.0, 1.0)
+    }
+
+    pub fn take_drag_volume(&mut self) -> Option<f32> {
+        let level = self.drag_volume.take()?;
+        self.anim.vol_display = level;
+        Some(level)
+    }
+
+    pub fn clamp_scroll(&mut self, total: usize) {
+        let max_off = total.saturating_sub(self.visible_device_rows);
+        if self.scroll_offset > max_off {
+            self.scroll_offset = max_off;
+        }
+    }
+
+    pub fn begin_page_transition(&mut self, devices: &[AudioDevice], volume: &VolumeState, cfg: &AppConfig) {
+        let mut enabled = BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut enabled as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+
+        self.page_transition = if enabled.as_bool() {
+            self.snapshot_page(devices, volume, cfg).ok().map(|visual| PageTransition {
+                visual: Some(visual),
+                started: Instant::now(),
+                from_height: self.displayed_height_dip,
+                progress: 0.0,
+            })
+        } else {
+            None
+        };
+    }
+
+    fn snapshot_page(
+        &mut self,
+        devices: &[AudioDevice],
+        volume: &VolumeState,
+        cfg: &AppConfig,
+    ) -> windows::core::Result<(ID2D1Bitmap, ID2D1Layer)> {
+        let rt = self.rt.as_ref().ok_or(E_FAIL)?;
+        unsafe {
+            let layer = rt.CreateLayer(None)?;
+            let size = rt.GetSize();
+            let mut format = rt.GetPixelFormat();
+            format.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            let snapshot = rt.CreateCompatibleRenderTarget(
+                Some(&size), None, Some(&format), D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )?;
+            let brushes = PanelBrushes::new(&snapshot, self.theme)?;
+            let visible = self.visible_devices(devices, cfg);
+            let hitboxes = std::mem::take(&mut self.hitboxes);
+            let slider_rect = self.slider_rect;
+            snapshot.BeginDraw();
+            snapshot.Clear(None);
+            // Include any unfinished transition so rapid clicks start from the current composition.
+            self.draw_page_frame(&snapshot, &visible, volume, cfg, &brushes);
+            self.hitboxes = hitboxes;
+            self.slider_rect = slider_rect;
+            snapshot.EndDraw(None, None)?;
+            Ok((snapshot.GetBitmap()?, layer))
+        }
+    }
+
+    pub fn render(&mut self, devices: &[AudioDevice], volume: &VolumeState, cfg: &AppConfig) -> bool {
+        let visible = self.visible_devices(devices, cfg);
+        self.clamp_scroll(visible.len());
+        let dpi = self.dpi();
+        let scale = dpi / 96.0;
+        let w_px = (PANEL_WIDTH_DIP * scale).round() as u32;
+        let h_px = (self.displayed_height_dip * scale).round() as u32;
+
+        unsafe {
+            if self.rt.is_none() {
+                self.rt = create_window_target(&self.d2d_factory, self.hwnd, dpi, w_px, h_px, self.has_backdrop).ok();
+            }
+            let Some(rt) = self.rt.clone() else { return false };
+            let Ok(brushes) = PanelBrushes::new(&rt, self.theme) else { return false };
+            self.hitboxes.clear();
+
+            rt.BeginDraw();
+            let background = self.wallpaper_background.unwrap_or_else(|| self.theme.clear_color(self.has_backdrop));
+            rt.Clear(Some(&background));
+            self.draw_page_frame(&rt, &visible, volume, cfg, &brushes);
+            self.draw_header(
+                &rt,
+                cfg,
+                &brushes.surface,
+                &brushes.hover,
+                &brushes.border,
+                &brushes.text,
+                &brushes.sub,
+                &brushes.active,
+                &brushes.accent,
+                &brushes.selection_text,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: HEADER_H },
+                D2D_POINT_2F { x: PANEL_WIDTH_DIP, y: HEADER_H },
+                &brushes.divider,
+                1.0,
+                None,
+            );
+
+            if rt.EndDraw(None, None).is_err() {
+                self.discard_render_target();
+                return false;
+            }
+            true
+        }
+    }
+
+    fn draw_page_frame(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        visible: &[&AudioDevice],
+        volume: &VolumeState,
+        cfg: &AppConfig,
+        brushes: &PanelBrushes,
+    ) {
+        let clip = D2D_RECT_F {
+            left: 0.0,
+            top: HEADER_H,
+            right: PANEL_WIDTH_DIP,
+            bottom: self.displayed_height_dip,
+        };
+        let identity = Matrix3x2 { M11: 1.0, M22: 1.0, ..Default::default() };
+        let mut offset = 0.0;
+        let first_hitbox = self.hitboxes.len();
+        unsafe {
+            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let blending = if let Some((progress, (outgoing, layer))) = self.page_transition
+                .as_ref().and_then(|transition| transition.visual.as_ref().map(|visual| (transition.progress, visual)))
+            {
+                let D2D_SIZE_F { width, height } = outgoing.GetSize();
+                let outgoing_offset = -PAGE_SLIDE_DIP * progress;
+                let destination = D2D_RECT_F {
+                    left: 0.0,
+                    top: outgoing_offset,
+                    right: width,
+                    bottom: height + outgoing_offset,
+                };
+                rt.DrawBitmap(outgoing, Some(&destination), 1.0 - progress, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+
+                offset = PAGE_SLIDE_DIP * (1.0 - progress);
+                rt.PushLayer(&D2D1_LAYER_PARAMETERS {
+                    contentBounds: clip,
+                    maskTransform: identity,
+                    opacity: progress,
+                    ..Default::default()
+                }, layer);
+                rt.SetTransform(&Matrix3x2 { M32: offset, ..identity });
+                true
+            } else {
+                false
+            };
+
+            self.draw_page(rt, visible, volume, cfg, brushes);
+            if blending {
+                rt.SetTransform(&identity);
+                rt.PopLayer();
+            }
+            rt.PopAxisAlignedClip();
+        }
+
+        for hitbox in &mut self.hitboxes[first_hitbox..] {
+            hitbox.rect.top = (hitbox.rect.top + offset).max(clip.top);
+            hitbox.rect.bottom = (hitbox.rect.bottom + offset).min(clip.bottom);
+        }
+    }
+
+    fn draw_page(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        visible: &[&AudioDevice],
+        volume: &VolumeState,
+        cfg: &AppConfig,
+        b: &PanelBrushes,
+    ) {
+        let theme = self.theme;
+        if self.show_settings {
+            if matches!(self.settings_page, SettingsPage::Updates | SettingsPage::About) {
+                self.draw_project_settings(rt, cfg, b);
+                return;
+            }
+            self.draw_settings(
+                rt, &theme, cfg, &b.surface, &b.hover, &b.border, &b.divider,
+                &b.text, &b.sub, &b.active, &b.accent, &b.selection_text, &b.danger,
+            );
+        } else {
+            self.draw_device_list(
+                rt, visible, cfg, &b.surface, &b.hover, &b.active, &b.border,
+                &b.text, &b.sub, &b.muted, &b.accent,
+            );
+            if self.active_tab == AudioTab::Capture {
+                self.draw_mic_meter_bar(
+                    rt, &theme, volume, &b.divider, &b.hover, &b.text, &b.sub, &b.accent,
+                );
+            } else {
+                self.draw_volume_bar(
+                    rt, volume, &b.divider, &b.hover, &b.text, &b.sub, &b.accent,
+                    &b.track, &b.thumb_outer,
+                );
+                if self.mixer_visible() {
+                    self.draw_mixer(rt, b);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        cfg: &AppConfig,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_active: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_selection_text: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            // Segmented tab pill container on left
+            let seg_rect = D2D_RECT_F {
+                left: 12.0,
+                top: 9.0,
+                right: 196.0,
+                bottom: 39.0,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: seg_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b_surface,
+            );
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: seg_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b_border,
+                1.0,
+                None,
+            );
+
+            let audio_tabs = [(HitTarget::TabPlayback, "播放设备"), (HitTarget::TabCapture, "麦克风")];
+            let settings_tabs = SettingsPage::TABS.map(|(page, label)| (HitTarget::SettingsPage(page), label));
+            let tabs: &[(HitTarget, &str)] = if self.show_settings { &settings_tabs } else { &audio_tabs };
+            let tab_w = 180.0 / tabs.len() as f32;
+            let tab_rect = |left| D2D_RECT_F { left, top: 11.0, right: left + tab_w, bottom: 37.0 };
+            let selected = self.selected_tab();
+            for (index, (target, _)) in tabs.iter().enumerate() {
+                let rect = tab_rect(14.0 + index as f32 * tab_w);
+                self.hitboxes.push(HitBox { rect, target: target.clone() });
+                if self.hover_target == *target && index as f32 != selected {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 4.5, radiusY: 4.5 }, b_hover);
+                }
+            }
+            let position = self.anim.tab_pill_x.clamp(0.0, tabs.len() as f32 - 1.0);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                rect: tab_rect(14.0 + position * tab_w), radiusX: 4.5, radiusY: 4.5,
+            }, b_active);
+            for (index, (_, label)) in tabs.iter().enumerate() {
+                let highlighted = index == position.round() as usize;
+                draw_text(rt, label, &self.font_tab, tab_rect(14.0 + index as f32 * tab_w),
+                    if highlighted { b_selection_text } else { b_sub });
+            }
+
+            if self.show_settings {
+                let home = D2D_RECT_F {
+                    left: PANEL_WIDTH_DIP - 114.0,
+                    top: 9.0,
+                    right: PANEL_WIDTH_DIP - 84.0,
+                    bottom: 39.0,
+                };
+                self.hitboxes.push(HitBox { rect: home, target: HitTarget::BtnHome });
+                if self.hover_target == HitTarget::BtnHome {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: home, radiusX: 6.0, radiusY: 6.0 },
+                        b_hover,
+                    );
+                }
+                draw_home_icon(rt, (home.left + home.right) * 0.5, 24.0, b_text);
+            }
+
+            // Right icon buttons for hidden devices and settings.
+            let btn_eye = D2D_RECT_F {
+                left: PANEL_WIDTH_DIP - 78.0,
+                top: 9.0,
+                right: PANEL_WIDTH_DIP - 48.0,
+                bottom: 39.0,
+            };
+            let btn_gear = D2D_RECT_F {
+                left: PANEL_WIDTH_DIP - 42.0,
+                top: 9.0,
+                right: PANEL_WIDTH_DIP - 12.0,
+                bottom: 39.0,
+            };
+
+            self.hitboxes.push(HitBox {
+                rect: btn_eye,
+                target: HitTarget::BtnManageHidden,
+            });
+            self.hitboxes.push(HitBox {
+                rect: btn_gear,
+                target: HitTarget::BtnSettings,
+            });
+
+            // Eye button background
+            let eye_active = !self.show_settings && self.manage_hidden;
+            if eye_active {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: btn_eye,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_active,
+                );
+            } else if self.hover_target == HitTarget::BtnManageHidden {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: btn_eye,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_hover,
+                );
+            }
+            draw_eye_icon(
+                rt,
+                &self.eye_outline,
+                (btn_eye.left + btn_eye.right) * 0.5,
+                (btn_eye.top + btn_eye.bottom) * 0.5,
+                false,
+                if eye_active { b_selection_text } else { b_text },
+            );
+            if !cfg.hidden_devices.is_empty() && !eye_active {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: btn_eye.right - 5.5,
+                            y: btn_eye.top + 5.5,
+                        },
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    },
+                    b_accent,
+                );
+            }
+
+            // Gear button background
+            if self.show_settings {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: btn_gear,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_active,
+                );
+            } else if self.hover_target == HitTarget::BtnSettings {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: btn_gear,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_hover,
+                );
+            }
+            draw_gear_icon(
+                rt,
+                (btn_gear.left + btn_gear.right) * 0.5,
+                (btn_gear.top + btn_gear.bottom) * 0.5,
+                if self.show_settings {
+                    b_selection_text
+                } else {
+                    b_text
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_device_list(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        devices: &[&AudioDevice],
+        cfg: &AppConfig,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_active: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_muted: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            let mut y = HEADER_H;
+            if self.manage_hidden {
+                draw_text(
+                    rt,
+                    "隐藏管理：点击右侧眼睛图标隐藏或恢复设备",
+                    &self.font_sub_center,
+                    D2D_RECT_F {
+                        left: 12.0,
+                        top: y + 2.0,
+                        right: PANEL_WIDTH_DIP - 12.0,
+                        bottom: y + BANNER_H,
+                    },
+                    b_accent,
+                );
+                y += BANNER_H;
+            }
+            y += LIST_PAD_TOP;
+
+            if devices.is_empty() {
+                let msg = if self.active_tab == AudioTab::Playback {
+                    "没有可显示的播放设备（可点右上角眼睛管理隐藏项）"
+                } else {
+                    "没有可显示的麦克风设备"
+                };
+                draw_text(
+                    rt,
+                    msg,
+                    &self.font_sub_center,
+                    D2D_RECT_F {
+                        left: 16.0,
+                        top: y,
+                        right: PANEL_WIDTH_DIP - 16.0,
+                        bottom: y + ROW_H,
+                    },
+                    b_sub,
+                );
+                return;
+            }
+
+            let slice_end = (self.scroll_offset + self.visible_device_rows).min(devices.len());
+
+            // 1. Draw hover/keyboard backgrounds on rows first
+            let mut row_y = y;
+            for (local_i, dev) in devices[self.scroll_offset..slice_end].iter().enumerate() {
+                let global_i = self.scroll_offset + local_i;
+                let row_rect = D2D_RECT_F {
+                    left: 10.0,
+                    top: row_y,
+                    right: PANEL_WIDTH_DIP - 10.0,
+                    bottom: row_y + ROW_H,
+                };
+                let is_hovered = self.hover_target == HitTarget::DeviceRow(dev.id.clone());
+                let is_kbd = self.selected_index == Some(global_i);
+                if (is_hovered || is_kbd) && !dev.is_default {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        b_hover,
+                    );
+                }
+                row_y += ROW_H + ROW_GAP;
+            }
+
+            // 2. Draw smoothly sliding active device card + left Fluent accent pill!
+            if let Some(ay) = self.anim.active_row_y {
+                let active_rect = D2D_RECT_F {
+                    left: 10.0,
+                    top: ay,
+                    right: PANEL_WIDTH_DIP - 10.0,
+                    bottom: ay + ROW_H,
+                };
+                let active_hovered = devices[self.scroll_offset..slice_end]
+                    .iter()
+                    .any(|d| d.is_default && self.hover_target == HitTarget::DeviceRow(d.id.clone()));
+                let active_card = D2D1_ROUNDED_RECT {
+                    rect: active_rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                rt.FillRoundedRectangle(&active_card, b_active);
+                if active_hovered {
+                    b_hover.SetOpacity(0.45);
+                    rt.FillRoundedRectangle(&active_card, b_hover);
+                    b_hover.SetOpacity(1.0);
+                }
+                rt.DrawRoundedRectangle(
+                    &active_card,
+                    b_border,
+                    1.0,
+                    None,
+                );
+                // Smoothly gliding left accent pill
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: active_rect.left + 2.5,
+                            top: active_rect.top + 13.0,
+                            right: active_rect.left + 5.5,
+                            bottom: active_rect.bottom - 13.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    b_accent,
+                );
+            }
+
+            // 3. Draw row contents (icons, labels, checkmarks / hide toggles)
+            for dev in devices[self.scroll_offset..slice_end].iter() {
+                let row_rect = D2D_RECT_F {
+                    left: 10.0,
+                    top: y,
+                    right: PANEL_WIDTH_DIP - 10.0,
+                    bottom: y + ROW_H,
+                };
+                let is_hidden = cfg.is_hidden(&dev.id);
+
+                self.hitboxes.push(HitBox {
+                    rect: row_rect,
+                    target: HitTarget::DeviceRow(dev.id.clone()),
+                });
+
+                let icon_brush = if is_hidden {
+                    b_muted
+                } else if dev.is_default {
+                    b_accent
+                } else {
+                    b_text
+                };
+                draw_device_icon(rt, dev.kind, row_rect.left + 26.0, y + ROW_H * 0.5, icon_brush);
+
+                let text_right = if self.manage_hidden {
+                    row_rect.right - 44.0
+                } else {
+                    row_rect.right - 34.0
+                };
+                let title_brush = if is_hidden { b_muted } else { b_text };
+                let sub_brush = if is_hidden { b_muted } else { b_sub };
+
+                let mut tags = Vec::new();
+                if is_hidden {
+                    tags.push("已隐藏");
+                }
+                if dev.is_default {
+                    tags.push("默认");
+                }
+                if dev.is_default_comm {
+                    tags.push("通信");
+                }
+                let sub_text = match (tags.is_empty(), dev.subtitle.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => dev.subtitle.clone(),
+                    (false, true) => tags.join(" · "),
+                    (false, false) => format!("{} · {}", tags.join(" · "), dev.subtitle),
+                };
+
+                if sub_text.is_empty() {
+                    draw_text(
+                        rt,
+                        &dev.name,
+                        if dev.is_default {
+                            &self.font_title_bold
+                        } else {
+                            &self.font_title
+                        },
+                        D2D_RECT_F {
+                            left: row_rect.left + 48.0,
+                            top: y + 4.0,
+                            right: text_right,
+                            bottom: y + ROW_H - 4.0,
+                        },
+                        title_brush,
+                    );
+                } else {
+                    draw_text(
+                        rt,
+                        &dev.name,
+                        if dev.is_default {
+                            &self.font_title_bold
+                        } else {
+                            &self.font_title
+                        },
+                        D2D_RECT_F {
+                            left: row_rect.left + 48.0,
+                            top: y + 6.0,
+                            right: text_right,
+                            bottom: y + 26.0,
+                        },
+                        title_brush,
+                    );
+                    draw_text(
+                        rt,
+                        &sub_text,
+                        &self.font_sub,
+                        D2D_RECT_F {
+                            left: row_rect.left + 48.0,
+                            top: y + 26.0,
+                            right: text_right,
+                            bottom: y + 44.0,
+                        },
+                        sub_brush,
+                    );
+                }
+
+                if self.manage_hidden {
+                    let eye_btn = D2D_RECT_F {
+                        left: row_rect.right - 36.0,
+                        top: y + 10.0,
+                        right: row_rect.right - 6.0,
+                        bottom: y + ROW_H - 10.0,
+                    };
+                    let eye_target = HitTarget::DeviceHideToggle(dev.id.clone());
+                    let eye_hovered = self.hover_target == eye_target;
+                    self.hitboxes.push(HitBox {
+                        rect: eye_btn,
+                        target: eye_target,
+                    });
+                    if eye_hovered {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: eye_btn,
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            b_surface,
+                        );
+                    }
+                    draw_eye_icon(
+                        rt,
+                        &self.eye_outline,
+                        (eye_btn.left + eye_btn.right) * 0.5,
+                        (eye_btn.top + eye_btn.bottom) * 0.5,
+                        is_hidden,
+                        if is_hidden { b_muted } else { b_accent },
+                    );
+                } else if dev.is_default {
+                    draw_checkmark(rt, row_rect.right - 18.0, y + ROW_H * 0.5, b_accent);
+                }
+
+                y += ROW_H + ROW_GAP;
+            }
+
+            // Scroll indicator pill on right edge if overflowing
+            if devices.len() > self.visible_device_rows {
+                let list_top = HEADER_H
+                    + if self.manage_hidden { BANNER_H } else { 0.0 }
+                    + LIST_PAD_TOP;
+                let list_h = self.visible_device_rows as f32 * ROW_H
+                    + (self.visible_device_rows - 1) as f32 * ROW_GAP;
+                let ratio = self.visible_device_rows as f32 / devices.len() as f32;
+                let thumb_h = (list_h * ratio).max(24.0);
+                let max_off = (devices.len() - self.visible_device_rows) as f32;
+                let frac = self.scroll_offset as f32 / max_off;
+                let thumb_y = list_top + frac * (list_h - thumb_h);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: PANEL_WIDTH_DIP - 5.0,
+                            top: thumb_y,
+                            right: PANEL_WIDTH_DIP - 2.0,
+                            bottom: thumb_y + thumb_h,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    b_muted,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_volume_bar(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        volume: &VolumeState,
+        b_divider: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_track: &ID2D1SolidColorBrush,
+        b_thumb_outer: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            let bottom = self.current_height_dip - self.mixer_height_dip();
+            let top = bottom - VOLUME_H;
+            let cy = top + VOLUME_H * 0.5;
+
+            rt.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: top },
+                D2D_POINT_2F {
+                    x: PANEL_WIDTH_DIP,
+                    y: top,
+                },
+                b_divider,
+                1.0,
+                None,
+            );
+
+            // Mute button
+            let mute_rect = D2D_RECT_F {
+                left: 12.0,
+                top: cy - 16.0,
+                right: 44.0,
+                bottom: cy + 16.0,
+            };
+            self.hitboxes.push(HitBox {
+                rect: mute_rect,
+                target: HitTarget::MuteButton,
+            });
+            if self.hover_target == HitTarget::MuteButton {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mute_rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_hover,
+                );
+            }
+            let mute_brush = if volume.muted || !volume.available {
+                b_sub
+            } else {
+                b_text
+            };
+            draw_device_icon(rt, DeviceKind::Speaker, 28.0, cy, mute_brush);
+            if volume.muted {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: 20.0, y: cy + 8.0 },
+                    D2D_POINT_2F { x: 36.0, y: cy - 8.0 },
+                    b_accent,
+                    1.8,
+                    None,
+                );
+            }
+
+            // Slider track + hit area
+            let s_left = 54.0;
+            let s_right = PANEL_WIDTH_DIP - 92.0;
+            self.slider_rect = D2D_RECT_F {
+                left: s_left,
+                top: cy - 14.0,
+                right: s_right,
+                bottom: cy + 14.0,
+            };
+            self.hitboxes.push(HitBox {
+                rect: self.slider_rect,
+                target: HitTarget::VolumeSlider,
+            });
+
+            let level = if volume.available {
+                self.drag_volume.unwrap_or(self.anim.vol_display).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fill_x = s_left + (s_right - s_left) * level;
+
+            // Background track
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: s_left,
+                        top: cy - 2.0,
+                        right: s_right,
+                        bottom: cy + 2.0,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                b_track,
+            );
+            // Smoothly animated active fill
+            if fill_x > s_left + 1.0 {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: s_left,
+                            top: cy - 2.0,
+                            right: fill_x,
+                            bottom: cy + 2.0,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    if volume.muted { b_sub } else { b_accent },
+                );
+            }
+
+            // Smoothly animated Win11 Fluent circular slider thumb
+            let ht = self.anim.thumb_hover_t.clamp(0.0, 1.0);
+            let dt = self.anim.thumb_drag_t.clamp(0.0, 1.0);
+            let outer_r = 8.4 + 1.2 * ht;
+            let inner_r = 5.0 + 1.4 * ht - 1.8 * dt;
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: fill_x, y: cy },
+                    radiusX: outer_r,
+                    radiusY: outer_r,
+                },
+                b_thumb_outer,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: fill_x, y: cy },
+                    radiusX: inner_r.max(3.6),
+                    radiusY: inner_r.max(3.6),
+                },
+                if volume.muted { b_sub } else { b_accent },
+            );
+
+            // Percentage text (follows smooth displayed level during motion)
+            let pct_str = if !volume.available {
+                "--".to_string()
+            } else if volume.muted {
+                "静音".to_string()
+            } else {
+                format!("{}%", (level * 100.0).round() as i32)
+            };
+            draw_text(
+                rt,
+                &pct_str,
+                &self.font_pct,
+                D2D_RECT_F {
+                    left: s_right + 4.0,
+                    top: top,
+                    right: PANEL_WIDTH_DIP - 52.0,
+                    bottom,
+                },
+                b_text,
+            );
+            let button = D2D_RECT_F { left: 304.0, top: cy - 15.0, right: 334.0, bottom: cy + 15.0 };
+            self.hitboxes.push(HitBox { rect: button, target: HitTarget::ToggleMixer });
+            if self.hover_target == HitTarget::ToggleMixer || self.mixer_open {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, radiusX: 6.0, radiusY: 6.0 }, b_hover);
+            }
+            draw_chevron(rt, 319.0, cy, self.mixer_open, b_text);
+        }
+    }
+
+    fn draw_mixer(&mut self, rt: &ID2D1RenderTarget, brushes: &PanelBrushes) {
+        let layout = MixerLayout {
+            top: self.current_height_dip - self.mixer_height_dip(),
+            width: PANEL_WIDTH_DIP,
+            rows: &self.mixer_rows,
+            scroll: self.mixer_scroll,
+            visible: self.mixer_visible_rows,
+        };
+        draw_mixer_contents(rt, brushes, &layout, [&self.font_title_bold, &self.font_title, &self.font_sub, &self.font_pct], &self.hover_target, &mut self.hitboxes);
+    }
+
+    /// Real-time live microphone peak meter bar for the Capture tab.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mic_meter_bar(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        theme: &ThemeColors,
+        volume: &VolumeState,
+        b_divider: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            let top = self.current_height_dip - VOLUME_H;
+            let cy = top + VOLUME_H * 0.5;
+
+            rt.DrawLine(
+                D2D_POINT_2F { x: 0.0, y: top },
+                D2D_POINT_2F {
+                    x: PANEL_WIDTH_DIP,
+                    y: top,
+                },
+                b_divider,
+                1.0,
+                None,
+            );
+
+            // Left clickable microphone mute button
+            let mute_rect = D2D_RECT_F {
+                left: 12.0,
+                top: cy - 16.0,
+                right: 44.0,
+                bottom: cy + 16.0,
+            };
+            self.hitboxes.push(HitBox {
+                rect: mute_rect,
+                target: HitTarget::MuteButton,
+            });
+            if self.hover_target == HitTarget::MuteButton {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mute_rect,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_hover,
+                );
+            }
+
+            let Ok(b_meter_bg) = rt.CreateSolidColorBrush(&theme.meter_bg, None) else {
+                return;
+            };
+            let Ok(b_meter_ok) = rt.CreateSolidColorBrush(&theme.meter_ok, None) else {
+                return;
+            };
+            let Ok(b_meter_warn) = rt.CreateSolidColorBrush(&theme.meter_warn, None) else {
+                return;
+            };
+            let Ok(b_meter_clip) = rt.CreateSolidColorBrush(&theme.meter_clip, None) else {
+                return;
+            };
+
+            let mic_icon_brush = if volume.muted || !volume.available {
+                b_sub
+            } else if self.anim.mic_level > 0.04 {
+                &b_meter_ok
+            } else {
+                b_text
+            };
+            draw_device_icon(rt, DeviceKind::Microphone, 28.0, cy, mic_icon_brush);
+            if volume.muted {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: 20.0, y: cy + 8.0 },
+                    D2D_POINT_2F { x: 36.0, y: cy - 8.0 },
+                    b_accent,
+                    1.8,
+                    None,
+                );
+            }
+
+            // Center: 28-segment crisp Win11 real-time peak meter + Peak-Hold capsule
+            let m_left = 54.0;
+            let m_right = PANEL_WIDTH_DIP - 52.0;
+            let total_w = m_right - m_left;
+            const SEGMENTS: usize = 28;
+            let gap = 2.6;
+            let seg_w = (total_w - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32;
+
+            let level = if volume.muted || !volume.available {
+                0.0
+            } else {
+                self.anim.mic_level.clamp(0.0, 1.0)
+            };
+            let peak_hold = if volume.muted || !volume.available {
+                0.0
+            } else {
+                self.anim.mic_peak_hold.clamp(0.0, 1.0)
+            };
+
+            let lit_float = level * SEGMENTS as f32;
+            let peak_idx = if peak_hold > 0.02 {
+                Some(((peak_hold * SEGMENTS as f32).ceil() as usize).clamp(1, SEGMENTS) - 1)
+            } else {
+                None
+            };
+
+            for i in 0..SEGMENTS {
+                let x = m_left + i as f32 * (seg_w + gap);
+                let frac = (i as f32 + 1.0) / SEGMENTS as f32;
+                let is_lit = (i as f32) < lit_float;
+                let is_peak = peak_idx == Some(i) && !is_lit;
+
+                // Subtle height wave: lit bars stand slightly taller for organic feel
+                let half_h = if is_lit || is_peak { 7.5 } else { 5.0 };
+                let seg_rect = D2D_RECT_F {
+                    left: x,
+                    top: cy - half_h,
+                    right: x + seg_w,
+                    bottom: cy + half_h,
+                };
+
+                let brush = if is_lit || is_peak {
+                    if frac > 0.86 {
+                        &b_meter_clip
+                    } else if frac > 0.64 {
+                        &b_meter_warn
+                    } else {
+                        &b_meter_ok
+                    }
+                } else {
+                    &b_meter_bg
+                };
+
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: seg_rect,
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    brush,
+                );
+            }
+
+            // Right label: live percentage or "静音"
+            let label = if !volume.available {
+                "--".to_string()
+            } else if volume.muted {
+                "静音".to_string()
+            } else {
+                format!("{}%", (level * 100.0).round() as i32)
+            };
+            draw_text(
+                rt,
+                &label,
+                &self.font_pct,
+                D2D_RECT_F {
+                    left: m_right + 4.0,
+                    top: top,
+                    right: PANEL_WIDTH_DIP - 14.0,
+                    bottom: self.current_height_dip,
+                },
+                if volume.muted { b_sub } else { b_text },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        theme: &ThemeColors,
+        cfg: &AppConfig,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_divider: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_active: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_selection_text: &ID2D1SolidColorBrush,
+        b_danger: &ID2D1SolidColorBrush,
+    ) {
+        if self.settings_page == SettingsPage::Hotkeys {
+            let mut y = HEADER_H + 10.0;
+            for action in HotkeyAction::ALL {
+                self.draw_hotkey_row(
+                    rt, y, action.label(), &cfg.hotkey(action),
+                    self.recording_hotkey == Some(action), HitTarget::SettingHotkey(action),
+                    b_surface, b_hover, b_border, b_text, b_accent,
+                );
+                y += 44.0;
+            }
+            self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
+            return;
+        }
+
+        unsafe {
+            let mut y = HEADER_H + 10.0;
+
+            // Theme 3-mode selector: 跟随系统 | 浅色 | 深色
+            draw_text(
+                rt,
+                "外观主题",
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: y + 1.0,
+                    right: 118.0,
+                    bottom: y + 35.0,
+                },
+                b_text,
+            );
+
+            let seg_box = D2D_RECT_F {
+                left: 120.0,
+                top: y + 3.0,
+                right: PANEL_WIDTH_DIP - 14.0,
+                bottom: y + 33.0,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: seg_box,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b_surface,
+            );
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: seg_box,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                b_border,
+                1.0,
+                None,
+            );
+
+            let inner_l = seg_box.left + 2.0;
+            let inner_w = (seg_box.right - seg_box.left - 4.0) / 3.0;
+            let targets = [
+                (HitTarget::ThemeSystem, "跟随系统"),
+                (HitTarget::ThemeLight, "浅色"),
+                (HitTarget::ThemeDark, "深色"),
+            ];
+
+            for (i, (tgt, _)) in targets.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: inner_l + i as f32 * inner_w,
+                    top: seg_box.top + 2.0,
+                    right: inner_l + (i + 1) as f32 * inner_w,
+                    bottom: seg_box.bottom - 2.0,
+                };
+                if self.hover_target == *tgt && cfg.theme_mode.index() != i {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: r,
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        },
+                        b_hover,
+                    );
+                }
+                self.hitboxes.push(HitBox {
+                    rect: r,
+                    target: tgt.clone(),
+                });
+            }
+
+            // Smoothly sliding theme indicator pill
+            let pill_x = inner_l + self.anim.theme_pill_x.clamp(0.0, 2.0) * inner_w;
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill_x,
+                        top: seg_box.top + 2.0,
+                        right: pill_x + inner_w,
+                        bottom: seg_box.bottom - 2.0,
+                    },
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                },
+                b_active,
+            );
+
+            let active_idx = self.anim.theme_pill_x.round() as usize;
+            for (i, (_, label)) in targets.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: inner_l + i as f32 * inner_w,
+                    top: seg_box.top + 2.0,
+                    right: inner_l + (i + 1) as f32 * inner_w,
+                    bottom: seg_box.bottom - 2.0,
+                };
+                draw_text(
+                    rt,
+                    label,
+                    &self.font_sub_center,
+                    r,
+                    if i == active_idx { b_selection_text } else { b_sub },
+                );
+            }
+
+            y += 86.0;
+            rt.DrawLine(
+                D2D_POINT_2F { x: 14.0, y },
+                D2D_POINT_2F {
+                    x: PANEL_WIDTH_DIP - 14.0,
+                    y,
+                },
+                b_divider,
+                1.0,
+                None,
+            );
+            y += 8.0;
+
+            // Toggle 1: Sync Communications
+            self.draw_toggle_row(
+                rt,
+                theme,
+                y,
+                "同步切换默认通信设备",
+                "语音/会议软件跟随切换",
+                self.anim.toggle_sync_t,
+                HitTarget::SettingSyncComm,
+                b_hover,
+                b_text,
+                b_sub,
+            );
+            y += 46.0;
+
+            // Toggle 2: Autostart
+            self.draw_toggle_row(
+                rt,
+                theme,
+                y,
+                "开机自动启动",
+                "登录 Windows 时静默驻留托盘",
+                self.anim.toggle_auto_t,
+                HitTarget::SettingAutostart,
+                b_hover,
+                b_text,
+                b_sub,
+            );
+            y += 46.0;
+
+            // Toggle 3: Corner OSD
+            self.draw_toggle_row(
+                rt,
+                theme,
+                y,
+                "设备切换提示",
+                "轮换时弹出 · 停留时间",
+                self.anim.toggle_osd_t,
+                HitTarget::SettingShowOsd,
+                b_hover,
+                b_text,
+                b_sub,
+            );
+            self.draw_popup_duration(rt, y, cfg, PopupKind::Device, b_surface, b_hover, b_border, b_text, b_sub);
+            y += 50.0;
+
+            if self.supports_tray_pin {
+                self.draw_toggle_row(
+                    rt,
+                    theme,
+                    y,
+                    "固定到任务栏托盘",
+                    "图标始终显示在任务栏可见区",
+                    self.anim.toggle_pin_t,
+                    HitTarget::SettingPinTray,
+                    b_hover,
+                    b_text,
+                    b_sub,
+                );
+            } else {
+                self.draw_setting_button(
+                    rt, y + 3.0, "任务栏托盘图标", "打开 Windows 设置", HitTarget::OpenTraySettings,
+                    b_surface, b_hover, b_border, b_text, b_accent, false,
+                );
+            }
+            y += 50.0;
+
+            self.draw_toggle_row(
+                rt,
+                theme,
+                y,
+                "音量浮窗",
+                "快捷键弹出 · 停留时间",
+                self.anim.toggle_volume_osd_t,
+                HitTarget::SettingShowVolumeOsd,
+                b_hover,
+                b_text,
+                b_sub,
+            );
+            self.draw_popup_duration(rt, y, cfg, PopupKind::Volume, b_surface, b_hover, b_border, b_text, b_sub);
+            y += 46.0;
+
+            self.draw_setting_button(
+                rt,
+                y,
+                "音量浮窗位置",
+                "预览并拖动",
+                HitTarget::SettingMoveVolumeOsd,
+                b_surface,
+                b_hover,
+                b_border,
+                b_text,
+                b_accent,
+                false,
+            );
+            y += VOLUME_SETTINGS_H - 46.0;
+
+            self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
+            self.draw_material_picker(rt, cfg.background_material, b_surface, b_hover, b_border, b_text, b_accent);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_popup_duration(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        y: f32,
+        cfg: &AppConfig,
+        kind: PopupKind,
+        surface: &ID2D1SolidColorBrush,
+        hover: &ID2D1SolidColorBrush,
+        border: &ID2D1SolidColorBrush,
+        text: &ID2D1SolidColorBrush,
+        sub: &ID2D1SolidColorBrush,
+    ) {
+        let rect = D2D_RECT_F { left: 165.0, top: y + 7.0, right: 277.0, bottom: y + 35.0 };
+        self.hitboxes.push(HitBox { rect, target: HitTarget::None });
+        let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 };
+        let duration = cfg.popup_hold_ms(kind);
+        unsafe {
+            rt.FillRoundedRectangle(&rounded, surface);
+            rt.DrawRoundedRectangle(&rounded, border, 1.0, None);
+            for (increase, left, symbol) in [(false, rect.left, "−"), (true, rect.right - 27.0, "+")] {
+                let button = D2D_RECT_F { left, right: left + 27.0, ..rect };
+                let target = HitTarget::PopupDuration(kind, increase);
+                let enabled = PopupKind::step(duration, increase) != duration;
+                if enabled {
+                    if self.hover_target == target {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: button, ..rounded }, hover);
+                    }
+                    self.hitboxes.push(HitBox { rect: button, target });
+                }
+                draw_text(rt, symbol, &self.font_tab, button, if enabled { text } else { sub });
+            }
+            draw_text(rt, &format!("{:.1} 秒", f64::from(duration) / 1000.0), &self.font_sub_center,
+                D2D_RECT_F { left: rect.left + 27.0, right: rect.right - 27.0, ..rect }, text);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_settings_footer(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        mut y: f32,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_divider: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_danger: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            rt.DrawLine(
+                D2D_POINT_2F { x: 14.0, y },
+                D2D_POINT_2F {
+                    x: PANEL_WIDTH_DIP - 14.0,
+                    y,
+                },
+                b_divider,
+                1.0,
+                None,
+            );
+            y += 12.0;
+
+            let (hint, hint_brush) = if let Some(error) = self.hotkey_error {
+                (error, b_danger)
+            } else if self.recording_hotkey.is_some() {
+                ("组合键或 F1–F24 · 退格清除 · Esc 取消", b_accent)
+            } else if self.settings_page == SettingsPage::Hotkeys {
+                ("点击右侧按钮录制组合键", b_sub)
+            } else {
+                ("中键点击托盘可一键轮换", b_sub)
+            };
+            draw_text(
+                rt,
+                hint,
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: 14.0,
+                    top: y,
+                    right: PANEL_WIDTH_DIP - 94.0,
+                    bottom: y + 32.0,
+                },
+                hint_brush,
+            );
+
+            let exit_rect = D2D_RECT_F {
+                left: PANEL_WIDTH_DIP - 88.0,
+                top: y + 2.0,
+                right: PANEL_WIDTH_DIP - 14.0,
+                bottom: y + 30.0,
+            };
+            self.hitboxes.push(HitBox {
+                rect: exit_rect,
+                target: HitTarget::SettingExitApp,
+            });
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: exit_rect,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                if self.hover_target == HitTarget::SettingExitApp {
+                    b_hover
+                } else {
+                    b_surface
+                },
+            );
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: exit_rect,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                b_border,
+                1.0,
+                None,
+            );
+            draw_text(rt, "退出程序", &self.font_tab, exit_rect, b_danger);
+        }
+    }
+
+    fn draw_project_settings(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, b: &PanelBrushes) {
+        let text = |label: &str, y, font, brush| {
+            draw_text(rt, label, font, D2D_RECT_F { left: 18.0, top: y, right: PANEL_WIDTH_DIP - 18.0, bottom: y + 25.0 }, brush);
+        };
+        if self.settings_page == SettingsPage::About {
+            text("QuickAudioSwitcher", HEADER_H + 12.0, &self.font_title_bold, &b.text);
+            text(&format!("版本 {} · Windows x64", updater::VERSION), HEADER_H + 38.0, &self.font_sub, &b.sub);
+            text(&format!("作者 {}", updater::AUTHOR), HEADER_H + 61.0, &self.font_title, &b.text);
+            self.draw_project_button(rt, b, HEADER_H + 94.0, "项目主页", "打开 GitHub", HitTarget::OpenProject);
+            self.draw_project_button(rt, b, HEADER_H + 139.0, "发布记录", "查看 Releases", HitTarget::OpenReleases);
+            return;
+        }
+
+        let theme = self.theme;
+        self.draw_toggle_row(rt, &theme, HEADER_H + 9.0, "自动检查更新", "启用后在后台定期检查", f32::from(cfg.auto_check_updates),
+            HitTarget::AutoCheckUpdates, &b.hover, &b.text, &b.sub);
+        self.draw_toggle_row(rt, &theme, HEADER_H + 55.0, "自动下载更新包", "发现新版本后下载到本机", f32::from(cfg.auto_download_updates),
+            HitTarget::AutoDownloadUpdates, &b.hover, &b.text, &b.sub);
+        text(&format!("当前版本 {}", updater::VERSION), HEADER_H + 104.0, &self.font_sub, &b.sub);
+        text(&self.update_status.text(), HEADER_H + 128.0, &self.font_title, &b.text);
+
+        if !self.update_status.busy() {
+            self.draw_project_button(rt, b, HEADER_H + 159.0, "手动检查", "检查更新", HitTarget::CheckForUpdates);
+        }
+        let (label, button, target) = if matches!(self.update_status, UpdateStatus::Downloaded(_, _)) {
+            ("本机更新包", "打开下载目录", HitTarget::OpenUpdateFolder)
+        } else if self.update_status.can_download() {
+            ("新版本", "下载更新包", HitTarget::DownloadUpdate)
+        } else {
+            ("更新来源", "查看 Releases", HitTarget::OpenReleases)
+        };
+        self.draw_project_button(rt, b, HEADER_H + 204.0, label, button, target);
+    }
+
+    fn draw_project_button(&mut self, rt: &ID2D1RenderTarget, brushes: &PanelBrushes, y: f32, label: &str, button: &str, target: HitTarget) {
+        self.draw_setting_button(rt, y, label, button, target, &brushes.surface, &brushes.hover,
+            &brushes.border, &brushes.text, &brushes.accent, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_material_picker(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        selected: BackgroundMaterial,
+        surface: &ID2D1SolidColorBrush,
+        hover: &ID2D1SolidColorBrush,
+        border: &ID2D1SolidColorBrush,
+        text: &ID2D1SolidColorBrush,
+        accent: &ID2D1SolidColorBrush,
+    ) {
+        let button = D2D_RECT_F {
+            left: 120.0, top: MATERIAL_ROW_Y + 3.0,
+            right: PANEL_WIDTH_DIP - 14.0, bottom: MATERIAL_ROW_Y + 33.0,
+        };
+        if !self.supports_materials {
+            draw_text(rt, "背景材质", &self.font_title, D2D_RECT_F {
+                left: 18.0, right: 118.0, top: button.top, bottom: button.bottom,
+            }, text);
+            draw_text(rt, "纯色（当前系统支持）", &self.font_title, button, text);
+            return;
+        }
+        let rounded = D2D1_ROUNDED_RECT { rect: button, radiusX: 6.0, radiusY: 6.0 };
+        self.hitboxes.push(HitBox { rect: button, target: HitTarget::MaterialPicker });
+        draw_text(rt, "背景材质", &self.font_title, D2D_RECT_F {
+            left: 18.0, right: 118.0, top: button.top, bottom: button.bottom,
+        }, text);
+        unsafe {
+            let focused = self.material_menu_open || self.hover_target == HitTarget::MaterialPicker;
+            rt.FillRoundedRectangle(&rounded, if focused { hover } else { surface });
+            rt.DrawRoundedRectangle(&rounded, border, 1.0, None);
+            let cx = button.right - 15.0;
+            let cy = (button.top + button.bottom) * 0.5;
+            rt.DrawLine(D2D_POINT_2F { x: cx - 3.5, y: cy - 1.5 }, D2D_POINT_2F { x: cx, y: cy + 2.0 }, text, 1.25, None);
+            rt.DrawLine(D2D_POINT_2F { x: cx, y: cy + 2.0 }, D2D_POINT_2F { x: cx + 3.5, y: cy - 1.5 }, text, 1.25, None);
+        }
+        draw_text(rt, selected.label(), &self.font_title, D2D_RECT_F {
+            left: button.left + 11.0, right: button.right - 29.0, ..button
+        }, text);
+
+        if !self.material_menu_open {
+            return;
+        }
+        let row_height = 32.0;
+        let menu = D2D_RECT_F {
+            top: button.bottom + 4.0,
+            bottom: button.bottom + 12.0 + BackgroundMaterial::OPTIONS.len() as f32 * row_height,
+            ..button
+        };
+        let rounded = D2D1_ROUNDED_RECT { rect: menu, radiusX: 8.0, radiusY: 8.0 };
+        // Cover the settings controls underneath, including the gaps between options.
+        self.hitboxes.push(HitBox { rect: menu, target: HitTarget::None });
+        unsafe {
+            let Ok(menu_surface) = rt.CreateSolidColorBrush(&self.theme.popup_surface, None) else {
+                return;
+            };
+            rt.FillRoundedRectangle(&rounded, &menu_surface);
+            rt.DrawRoundedRectangle(&rounded, border, 1.0, None);
+        }
+        for (index, material) in BackgroundMaterial::OPTIONS.into_iter().enumerate() {
+            let top = menu.top + 4.0 + index as f32 * row_height;
+            let row = D2D_RECT_F { left: menu.left + 4.0, right: menu.right - 4.0, top, bottom: top + row_height };
+            let target = HitTarget::MaterialChoice(material);
+            if self.hover_target == target {
+                unsafe {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 5.0, radiusY: 5.0 }, hover);
+                }
+            }
+            self.hitboxes.push(HitBox { rect: row, target });
+            if material == selected {
+                draw_checkmark(rt, row.left + 12.0, top + row_height * 0.5, accent);
+            }
+            draw_text(rt, material.label(), &self.font_title, D2D_RECT_F { left: row.left + 25.0, ..row }, text);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_row(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        theme: &ThemeColors,
+        y: f32,
+        title: &str,
+        sub: &str,
+        t: f32,
+        target: HitTarget,
+        b_hover: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            let row = D2D_RECT_F {
+                left: 10.0,
+                top: y,
+                right: PANEL_WIDTH_DIP - 10.0,
+                bottom: y + 42.0,
+            };
+            if self.hover_target == target {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: row,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    b_hover,
+                );
+            }
+            self.hitboxes.push(HitBox { rect: row, target });
+
+            draw_text(
+                rt,
+                title,
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: y + 3.0,
+                    right: row.right - 56.0,
+                    bottom: y + 22.0,
+                },
+                b_text,
+            );
+            draw_text(
+                rt,
+                sub,
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: y + 22.0,
+                    right: row.right - 56.0,
+                    bottom: y + 38.0,
+                },
+                b_sub,
+            );
+
+            // Smoothly interpolated Win11 Fluent Toggle Switch (40x20)
+            let t = t.clamp(0.0, 1.0);
+            let sw = D2D_RECT_F {
+                left: row.right - 48.0,
+                top: y + 11.0,
+                right: row.right - 8.0,
+                bottom: y + 31.0,
+            };
+
+            let bg_col = lerp_color(theme.toggle_off_bg, theme.accent, t);
+            let border_col = lerp_color(theme.toggle_off_border, theme.accent, t);
+            let knob_col = lerp_color(theme.toggle_off_border, theme.accent_text, t);
+
+            if let (Ok(b_bg), Ok(b_bd), Ok(b_kn)) = (
+                rt.CreateSolidColorBrush(&bg_col, None),
+                rt.CreateSolidColorBrush(&border_col, None),
+                rt.CreateSolidColorBrush(&knob_col, None),
+            ) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: sw,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &b_bg,
+                );
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: sw,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &b_bd,
+                    1.2,
+                    None,
+                );
+                let knob_x = (sw.left + 10.0) + t * 20.0;
+                let knob_r = 5.5 + 0.5 * t;
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: knob_x,
+                            y: (sw.top + sw.bottom) * 0.5,
+                        },
+                        radiusX: knob_r,
+                        radiusY: knob_r,
+                    },
+                    &b_kn,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hotkey_row(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        y: f32,
+        label: &str,
+        hotkey: &HotkeySpec,
+        recording: bool,
+        target: HitTarget,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+    ) {
+        let display = if recording {
+            match self.hotkey_preview {
+                Some(spec) if spec.is_valid() => spec.format_keys(),
+                Some(spec) => format!("{} + …", spec.format_keys()),
+                None => "按下组合键…".to_string(),
+            }
+        } else {
+            hotkey.format_display()
+        };
+        self.draw_setting_button(rt, y, label, &display, target, b_surface, b_hover, b_border, b_text, b_accent, recording);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_setting_button(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        y: f32,
+        label: &str,
+        display: &str,
+        target: HitTarget,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        recording: bool,
+    ) {
+        unsafe {
+            draw_text(
+                rt,
+                label,
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 18.0,
+                    top: y,
+                    right: PANEL_WIDTH_DIP - 148.0,
+                    bottom: y + 36.0,
+                },
+                b_text,
+            );
+
+            let btn = D2D_RECT_F {
+                left: PANEL_WIDTH_DIP - 146.0,
+                top: y + 3.0,
+                right: PANEL_WIDTH_DIP - 14.0,
+                bottom: y + 33.0,
+            };
+            let hovered = self.hover_target == target;
+            self.hitboxes.push(HitBox { rect: btn, target });
+
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: btn,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                if hovered { b_hover } else { b_surface },
+            );
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: btn,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                if recording { b_accent } else { b_border },
+                if recording { 1.6 } else { 1.0 },
+                None,
+            );
+
+            draw_text(
+                rt,
+                display,
+                &self.font_sub_center,
+                btn,
+                if recording { b_accent } else { b_text },
+            );
+        }
+    }
+}
+
+fn make_font(
+    dwrite: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+    ellipsis: bool,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-CN"),
+        )?;
+        let _ = fmt.SetTextAlignment(align);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if ellipsis {
+            if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &sign);
+            }
+        }
+        Ok(fmt)
+    }
+}
+
+fn draw_text(
+    rt: &ID2D1RenderTarget,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        rt.DrawText(
+            &wide,
+            fmt,
+            &rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+/// Crisp vector icons drawn natively in Direct2D (no external fonts/assets needed).
+pub fn draw_device_icon(
+    rt: &ID2D1RenderTarget,
+    kind: DeviceKind,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        match kind {
+            DeviceKind::Speaker => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 7.5,
+                            top: cy - 3.0,
+                            right: cx - 3.5,
+                            bottom: cy + 3.0,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 3.5, y: cy - 3.0 },
+                    D2D_POINT_2F { x: cx + 1.5, y: cy - 6.5 },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 1.5, y: cy - 6.5 },
+                    D2D_POINT_2F { x: cx + 1.5, y: cy + 6.5 },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 1.5, y: cy + 6.5 },
+                    D2D_POINT_2F { x: cx - 3.5, y: cy + 3.0 },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 4.5, y: cy - 3.0 },
+                    D2D_POINT_2F { x: cx + 5.5, y: cy },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 5.5, y: cy },
+                    D2D_POINT_2F { x: cx + 4.5, y: cy + 3.0 },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 7.2, y: cy - 5.2 },
+                    D2D_POINT_2F { x: cx + 8.6, y: cy },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 8.6, y: cy },
+                    D2D_POINT_2F { x: cx + 7.2, y: cy + 5.2 },
+                    brush,
+                    1.4,
+                    None,
+                );
+            }
+            DeviceKind::Headphones | DeviceKind::Headset => {
+                let pts = [
+                    D2D_POINT_2F { x: cx - 7.0, y: cy + 1.0 },
+                    D2D_POINT_2F { x: cx - 6.5, y: cy - 4.5 },
+                    D2D_POINT_2F { x: cx - 3.0, y: cy - 7.5 },
+                    D2D_POINT_2F { x: cx + 3.0, y: cy - 7.5 },
+                    D2D_POINT_2F { x: cx + 6.5, y: cy - 4.5 },
+                    D2D_POINT_2F { x: cx + 7.0, y: cy + 1.0 },
+                ];
+                for pair in pts.windows(2) {
+                    rt.DrawLine(pair[0], pair[1], brush, 1.6, None);
+                }
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 8.2,
+                            top: cy - 0.5,
+                            right: cx - 4.8,
+                            bottom: cy + 6.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                );
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + 4.8,
+                            top: cy - 0.5,
+                            right: cx + 8.2,
+                            bottom: cy + 6.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                );
+                if kind == DeviceKind::Headset {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: cx + 6.5, y: cy + 5.5 },
+                        D2D_POINT_2F { x: cx + 2.0, y: cy + 8.2 },
+                        brush,
+                        1.4,
+                        None,
+                    );
+                }
+            }
+            DeviceKind::Monitor => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 8.5,
+                            top: cy - 6.5,
+                            right: cx + 8.5,
+                            bottom: cy + 3.5,
+                        },
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy + 3.5 },
+                    D2D_POINT_2F { x: cx, y: cy + 6.8 },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 4.5, y: cy + 6.8 },
+                    D2D_POINT_2F { x: cx + 4.5, y: cy + 6.8 },
+                    brush,
+                    1.5,
+                    None,
+                );
+            }
+            DeviceKind::Microphone => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 3.0,
+                            top: cy - 7.5,
+                            right: cx + 3.0,
+                            bottom: cy + 1.5,
+                        },
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                let cradle = [
+                    D2D_POINT_2F { x: cx - 5.5, y: cy - 1.5 },
+                    D2D_POINT_2F { x: cx - 5.0, y: cy + 2.5 },
+                    D2D_POINT_2F { x: cx, y: cy + 4.8 },
+                    D2D_POINT_2F { x: cx + 5.0, y: cy + 2.5 },
+                    D2D_POINT_2F { x: cx + 5.5, y: cy - 1.5 },
+                ];
+                for pair in cradle.windows(2) {
+                    rt.DrawLine(pair[0], pair[1], brush, 1.4, None);
+                }
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx, y: cy + 4.8 },
+                    D2D_POINT_2F { x: cx, y: cy + 8.0 },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 3.5, y: cy + 8.0 },
+                    D2D_POINT_2F { x: cx + 3.5, y: cy + 8.0 },
+                    brush,
+                    1.4,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+fn create_eye_outline(factory: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let point = |x, y| D2D_POINT_2F { x, y };
+    let curve = |point1, point2, point3| D2D1_BEZIER_SEGMENT { point1, point2, point3 };
+    unsafe {
+        let outline = factory.CreatePathGeometry()?;
+        let sink = outline.Open()?;
+        sink.BeginFigure(point(-7.4, 0.0), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddBeziers(&[
+            curve(point(-7.4, -1.3), point(-4.1, -4.35), point(0.0, -4.35)),
+            curve(point(4.1, -4.35), point(7.4, -1.3), point(7.4, 0.0)),
+            curve(point(7.4, 1.3), point(4.1, 4.35), point(0.0, 4.35)),
+            curve(point(-4.1, 4.35), point(-7.4, 1.3), point(-7.4, 0.0)),
+        ]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(outline)
+    }
+}
+
+fn draw_eye_icon(
+    rt: &ID2D1RenderTarget,
+    outline: &ID2D1PathGeometry,
+    cx: f32,
+    cy: f32,
+    slashed: bool,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        let mut previous = Matrix3x2::default();
+        rt.GetTransform(&mut previous);
+        let mut translated = previous;
+        translated.M31 += cx * previous.M11 + cy * previous.M21;
+        translated.M32 += cx * previous.M12 + cy * previous.M22;
+        rt.SetTransform(&translated);
+        rt.DrawGeometry(outline, brush, 1.4, None);
+        rt.SetTransform(&previous);
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 2.2,
+                radiusY: 2.2,
+            },
+            brush,
+        );
+        if slashed {
+            let start = D2D_POINT_2F { x: cx - 6.3, y: cy + 5.2 };
+            let end = D2D_POINT_2F { x: cx + 6.3, y: cy - 5.2 };
+            rt.DrawLine(start, end, brush, 1.5, None);
+            for point in [start, end] {
+                rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 0.75, radiusY: 0.75 }, brush);
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_mixer_contents(
+    rt: &ID2D1RenderTarget,
+    b: &PanelBrushes,
+    layout: &MixerLayout<'_>,
+    fonts: [&IDWriteTextFormat; 4],
+    hover: &HitTarget,
+    hitboxes: &mut Vec<HitBox>,
+) {
+    let top = layout.top;
+    hitboxes.push(HitBox {
+        rect: D2D_RECT_F { left: 0.0, top, right: layout.width, bottom: layout.bottom() },
+        target: HitTarget::MixerArea,
+    });
+    unsafe {
+        rt.DrawLine(D2D_POINT_2F { x: 0.0, y: top }, D2D_POINT_2F { x: layout.width, y: top }, &b.divider, 1.0, None);
+        draw_text(rt, "音量合成器", fonts[0], D2D_RECT_F {
+            left: 18.0, top, right: layout.width - 95.0, bottom: top + MIXER_HEADER_H,
+        }, &b.text);
+        if layout.rows.len() > layout.visible {
+            for (forward, x) in [(false, layout.width - 61.0), (true, layout.width - 29.0)] {
+                let enabled = if forward {
+                    layout.scroll + layout.visible < layout.rows.len()
+                } else { layout.scroll != 0 };
+                let rect = D2D_RECT_F { left: x - 13.0, top: top + 5.0, right: x + 13.0, bottom: top + 31.0 };
+                let target = HitTarget::MixerScroll(forward);
+                if enabled {
+                    if *hover == target {
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 }, &b.hover);
+                    }
+                    hitboxes.push(HitBox { rect, target });
+                }
+                draw_chevron(rt, x, top + 18.0, !forward, if enabled { &b.text } else { &b.muted });
+            }
+        }
+        if layout.rows.is_empty() {
+            draw_text(rt, "当前播放设备没有应用音频会话", fonts[2], D2D_RECT_F {
+                left: 18.0, top: top + MIXER_HEADER_H, right: layout.width - 18.0,
+                bottom: layout.bottom() - MIXER_PADDING,
+            }, &b.sub);
+        }
+        for (index, row) in layout.rows.iter().skip(layout.scroll).take(layout.visible).enumerate() {
+            let y = top + MIXER_HEADER_H + index as f32 * MIXER_ROW_H;
+            let cy = y + MIXER_ROW_H * 0.5;
+            let target = HitTarget::MixerSlider(row.id.clone());
+            if *hover == target {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 10.0, top: y, right: layout.width - 10.0, bottom: y + MIXER_ROW_H },
+                    radiusX: 6.0, radiusY: 6.0,
+                }, &b.hover);
+            }
+            let icon_bounds = D2D_RECT_F { left: 17.0, right: 37.0, top: cy - 10.0, bottom: cy + 10.0 };
+            let icon = row.icon.as_ref().and_then(|pixels| {
+                let mut properties = D2D1_BITMAP_PROPERTIES { dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+                properties.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                properties.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+                rt.CreateBitmap(D2D_SIZE_U { width: ICON_PX, height: ICON_PX }, Some(pixels.as_ptr().cast()), ICON_PX * 4, &properties).ok()
+            });
+            if let Some(icon) = icon {
+                rt.DrawBitmap(&icon, Some(&icon_bounds), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            } else {
+                draw_device_icon(rt, if row.id == "system" { DeviceKind::Speaker } else { DeviceKind::Monitor }, 27.0, cy, &b.sub);
+            }
+            draw_text(rt, &row.name, fonts[1], D2D_RECT_F { left: 46.0, top: y, right: layout.track_left() - 13.0, bottom: y + MIXER_ROW_H }, &b.text);
+            hitboxes.push(HitBox {
+                rect: D2D_RECT_F { left: layout.track_left() - 8.0, top: cy - 14.0, right: layout.track_right() + 8.0, bottom: cy + 14.0 },
+                target,
+            });
+            let fill = layout.track_left() + (layout.track_right() - layout.track_left()) * row.level;
+            let color = if row.muted { &b.sub } else { &b.accent };
+            for (end, brush) in [(layout.track_right(), &b.track), (fill, color)] {
+                if end > layout.track_left() {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: layout.track_left(), top: cy - 2.0, right: end, bottom: cy + 2.0 },
+                        radiusX: 2.0, radiusY: 2.0,
+                    }, brush);
+                }
+            }
+            for (radius, brush) in [(7.4, &b.thumb_outer), (4.6, color)] {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: fill, y: cy }, radiusX: radius, radiusY: radius }, brush);
+            }
+            let value = if row.muted { "静音".to_string() } else { format!("{:.0}%", row.level * 100.0) };
+            draw_text(rt, &value, fonts[3], D2D_RECT_F { left: layout.width - 53.0, top: y, right: layout.width - 14.0, bottom: y + MIXER_ROW_H }, &b.text);
+        }
+    }
+}
+
+pub(crate) fn draw_chevron(rt: &ID2D1RenderTarget, x: f32, y: f32, up: bool, brush: &ID2D1SolidColorBrush) {
+    let direction = if up { -1.0 } else { 1.0 };
+    let tip = D2D_POINT_2F { x, y: y + 2.5 * direction };
+    unsafe {
+        for dx in [-4.5, 4.5] {
+            rt.DrawLine(D2D_POINT_2F { x: x + dx, y: y - 2.0 * direction }, tip, brush, 1.4, None);
+        }
+    }
+}
+
+fn draw_home_icon(rt: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    let point = |x, y| D2D_POINT_2F { x: cx + x, y: cy + y };
+    let segments = [
+        (point(-7.0, -0.5), point(0.0, -6.5)),
+        (point(0.0, -6.5), point(7.0, -0.5)),
+        (point(-5.0, -2.2), point(-5.0, 6.0)),
+        (point(-5.0, 6.0), point(5.0, 6.0)),
+        (point(5.0, 6.0), point(5.0, -2.2)),
+        (point(-1.6, 6.0), point(-1.6, 1.4)),
+        (point(-1.6, 1.4), point(1.6, 1.4)),
+        (point(1.6, 1.4), point(1.6, 6.0)),
+    ];
+    unsafe {
+        for (start, end) in segments {
+            rt.DrawLine(start, end, brush, 1.4, None);
+        }
+    }
+}
+
+fn draw_gear_icon(rt: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 4.5,
+                radiusY: 4.5,
+            },
+            brush,
+            1.6,
+            None,
+        );
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 1.6,
+                radiusY: 1.6,
+            },
+            brush,
+        );
+        for i in 0..8 {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (s, c) = angle.sin_cos();
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + c * 5.0,
+                    y: cy + s * 5.0,
+                },
+                D2D_POINT_2F {
+                    x: cx + c * 7.2,
+                    y: cy + s * 7.2,
+                },
+                brush,
+                1.7,
+                None,
+            );
+        }
+    }
+}
+
+fn draw_checkmark(rt: &ID2D1RenderTarget, cx: f32, cy: f32, brush: &ID2D1SolidColorBrush) {
+    unsafe {
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx - 5.0, y: cy + 0.5 },
+            D2D_POINT_2F { x: cx - 1.5, y: cy + 4.0 },
+            brush,
+            1.9,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: cx - 1.5, y: cy + 4.0 },
+            D2D_POINT_2F { x: cx + 5.5, y: cy - 3.8 },
+            brush,
+            1.9,
+            None,
+        );
+    }
+}
