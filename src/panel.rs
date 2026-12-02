@@ -30,7 +30,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -46,8 +46,12 @@ pub const MIN_PANEL_HEIGHT_DIP: f32 = 280.0;
 pub const MIN_FONT_PERCENT: u32 = 85;
 pub const MAX_FONT_PERCENT: u32 = 125;
 const HEADER_H: f32 = 48.0;
+const TAB_LEFT: f32 = 14.0;
+const HOME_BUTTON_INSET: f32 = 114.0;
+const TAB_BUTTON_GAP: f32 = 8.0;
 const BANNER_H: f32 = 28.0;
 const ROW_H: f32 = 50.0;
+const DEVICE_SLIDE_SECONDS: f32 = 0.22;
 const ROW_GAP: f32 = 4.0;
 const LIST_PAD_TOP: f32 = 4.0;
 const LIST_PAD_BOTTOM: f32 = 8.0;
@@ -211,11 +215,19 @@ impl PanelBrushes {
 }
 
 #[derive(Debug, Clone)]
+struct DeviceSlide {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+#[derive(Debug, Clone)]
 struct AnimState {
     /// 0.0 = Playback, 1.0 = Capture
     tab_pill_x: f32,
     /// Smooth Y top position of active device highlight & accent indicator
     active_row_y: Option<f32>,
+    device_slide: Option<DeviceSlide>,
     /// Smoothly interpolated displayed volume level (0.0..=1.0)
     vol_display: f32,
     /// Smooth slider thumb hover/drag state (0.0 = idle, 1.0 = hover, 2.0 = drag)
@@ -242,6 +254,7 @@ impl Default for AnimState {
         Self {
             tab_pill_x: 0.0,
             active_row_y: None,
+            device_slide: None,
             vol_display: 0.0,
             thumb_hover_t: 0.0,
             thumb_drag_t: 0.0,
@@ -276,6 +289,7 @@ pub struct PanelView {
     resize_origin: Option<POINT>,
     settings_scroll: f32,
     font_tab: IDWriteTextFormat,
+    settings_label_widths: [f32; SettingsPage::TABS.len()],
     font_title: IDWriteTextFormat,
     font_title_bold: IDWriteTextFormat,
     font_sub: IDWriteTextFormat,
@@ -359,6 +373,7 @@ impl PanelView {
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 false,
             )?;
+            let settings_label_widths = measure_settings_labels(&dwrite, &font_tab);
             let font_title = make_font(
                 &dwrite,
                 family,
@@ -417,6 +432,7 @@ impl PanelView {
                 resize_origin: None,
                 settings_scroll: 0.0,
                 font_tab,
+                settings_label_widths,
                 font_title,
                 font_title_bold,
                 font_sub,
@@ -487,6 +503,7 @@ impl PanelView {
             make_font(&self.dwrite, family, 11.5 * scale, regular, center, true)?,
             make_font(&self.dwrite, family, 12.0 * scale, regular, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?,
         ];
+        self.settings_label_widths = measure_settings_labels(&self.dwrite, &tab);
         (self.font_tab, self.font_title, self.font_title_bold, self.font_sub, self.font_sub_center, self.font_pct)
             = (tab, title, title_bold, sub, sub_center, pct);
         Ok(())
@@ -521,6 +538,7 @@ impl PanelView {
 
     pub fn reset_active_row_anim(&mut self) {
         self.anim.active_row_y = None;
+        self.anim.device_slide = None;
     }
 
     fn selected_tab(&self) -> f32 {
@@ -551,6 +569,7 @@ impl PanelView {
         self.anim.mic_peak_hold = 0.0;
         self.anim.mic_peak_hold_timer = 0.0;
         self.anim.active_row_y = self.target_active_row_y(all_devices, cfg);
+        self.anim.device_slide = None;
         self.anim.last_tick = Some(Instant::now());
     }
 
@@ -592,19 +611,28 @@ impl PanelView {
 
         // 2. Active device highlight & left accent indicator slide
         let target_row_y = self.target_active_row_y(all_devices, cfg);
-        match (self.anim.active_row_y, target_row_y) {
-            (Some(mut cur_y), Some(ty)) => {
-                if exp_smooth(&mut cur_y, ty, 20.0, dt, 0.25) {
-                    active = true;
+        if let (Some(current), Some(target)) = (self.anim.active_row_y, target_row_y) {
+            if self.anim.device_slide.as_ref().is_none_or(|slide| slide.to != target) {
+                self.anim.device_slide = (current != target).then_some(DeviceSlide {
+                    from: current,
+                    to: target,
+                    start: now,
+                });
+            }
+            if let Some(slide) = &self.anim.device_slide {
+                let progress = (now.duration_since(slide.start).as_secs_f32() / DEVICE_SLIDE_SECONDS).min(1.0);
+                let eased = progress * progress * (3.0 - 2.0 * progress);
+                self.anim.active_row_y = Some(slide.from + (slide.to - slide.from) * eased);
+                if progress == 1.0 {
+                    self.anim.active_row_y = Some(target);
+                    self.anim.device_slide = None;
                 }
-                self.anim.active_row_y = Some(cur_y);
+                active = true;
             }
-            (None, Some(ty)) => {
-                self.anim.active_row_y = Some(ty);
-            }
-            (_, None) => {
-                self.anim.active_row_y = None;
-            }
+        } else {
+            active |= self.anim.active_row_y != target_row_y;
+            self.anim.active_row_y = target_row_y;
+            self.anim.device_slide = None;
         }
 
         // 3. Volume slider smooth interpolation + thumb scale
@@ -1186,11 +1214,25 @@ impl PanelView {
         b_selection_text: &ID2D1SolidColorBrush,
     ) {
         unsafe {
+            let audio_tabs = [(HitTarget::TabPlayback, "播放设备"), (HitTarget::TabCapture, "麦克风")];
+            let settings_tabs = SettingsPage::TABS.map(|(page, label)| (HitTarget::SettingsPage(page), label));
+            let settings_widths = settings_tab_widths(self.settings_label_widths, self.width_dip);
+            let (tabs, widths): (&[(HitTarget, &str)], &[f32]) = if self.show_settings {
+                (&settings_tabs, &settings_widths)
+            } else {
+                (&audio_tabs, &[90.0, 90.0])
+            };
+            let mut rects = [D2D_RECT_F::default(); SettingsPage::TABS.len()];
+            let mut right = TAB_LEFT;
+            for (rect, width) in rects.iter_mut().zip(widths) {
+                *rect = D2D_RECT_F { left: right, top: 11.0, right: right + width, bottom: 37.0 };
+                right = rect.right;
+            }
             // Segmented tab pill container on left
             let seg_rect = D2D_RECT_F {
-                left: 12.0,
+                left: TAB_LEFT - 2.0,
                 top: 9.0,
-                right: 196.0,
+                right: right + 2.0,
                 bottom: 39.0,
             };
             rt.FillRoundedRectangle(
@@ -1212,32 +1254,34 @@ impl PanelView {
                 None,
             );
 
-            let audio_tabs = [(HitTarget::TabPlayback, "播放设备"), (HitTarget::TabCapture, "麦克风")];
-            let settings_tabs = SettingsPage::TABS.map(|(page, label)| (HitTarget::SettingsPage(page), label));
-            let tabs: &[(HitTarget, &str)] = if self.show_settings { &settings_tabs } else { &audio_tabs };
-            let tab_w = 180.0 / tabs.len() as f32;
-            let tab_rect = |left| D2D_RECT_F { left, top: 11.0, right: left + tab_w, bottom: 37.0 };
             let selected = self.selected_tab();
-            for (index, (target, _)) in tabs.iter().enumerate() {
-                let rect = tab_rect(14.0 + index as f32 * tab_w);
+            for (index, ((target, _), &rect)) in tabs.iter().zip(&rects).enumerate() {
                 self.hitboxes.push(HitBox { rect, target: target.clone() });
                 if self.hover_target == *target && index as f32 != selected {
                     rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 4.5, radiusY: 4.5 }, b_hover);
                 }
             }
             let position = self.anim.tab_pill_x.clamp(0.0, tabs.len() as f32 - 1.0);
+            let from = rects[position.floor() as usize];
+            let to = rects[position.ceil() as usize];
+            let progress = position.fract();
+            let pill = D2D_RECT_F {
+                left: from.left + (to.left - from.left) * progress,
+                right: from.right + (to.right - from.right) * progress,
+                ..from
+            };
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
-                rect: tab_rect(14.0 + position * tab_w), radiusX: 4.5, radiusY: 4.5,
+                rect: pill, radiusX: 4.5, radiusY: 4.5,
             }, b_active);
-            for (index, (_, label)) in tabs.iter().enumerate() {
+            for (index, ((_, label), &rect)) in tabs.iter().zip(&rects).enumerate() {
                 let highlighted = index == position.round() as usize;
-                draw_text(rt, label, &self.font_tab, tab_rect(14.0 + index as f32 * tab_w),
+                draw_text(rt, label, &self.font_tab, rect,
                     if highlighted { b_selection_text } else { b_sub });
             }
 
             if self.show_settings {
                 let home = D2D_RECT_F {
-                    left: self.width_dip - 114.0,
+                    left: self.width_dip - HOME_BUTTON_INSET,
                     top: 9.0,
                     right: self.width_dip - 84.0,
                     bottom: 39.0,
@@ -2714,6 +2758,62 @@ impl PanelView {
                 if recording { b_accent } else { b_text },
             );
         }
+    }
+}
+
+fn measure_settings_labels(dwrite: &IDWriteFactory, font: &IDWriteTextFormat) -> [f32; SettingsPage::TABS.len()] {
+    SettingsPage::TABS.map(|(_, label)| {
+        let text: Vec<u16> = label.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let measured = dwrite.CreateTextLayout(&text, font, 1024.0, HEADER_H)
+                .and_then(|layout| layout.GetMetrics(&mut metrics));
+            if measured.is_ok() {
+                metrics.widthIncludingTrailingWhitespace.ceil()
+            } else {
+                (font.GetFontSize() * text.len() as f32).ceil()
+            }
+        }
+    })
+}
+
+fn settings_tab_widths(labels: [f32; SettingsPage::TABS.len()], panel_width: f32) -> [f32; SettingsPage::TABS.len()] {
+    let preferred = labels.map(|label| (label + 14.0).max(45.0));
+    let minimum = labels.map(|label| label + 4.0);
+    let available = panel_width - HOME_BUTTON_INSET - TAB_BUTTON_GAP - TAB_LEFT - 2.0;
+    let minimum_total = minimum.iter().sum::<f32>();
+    let preferred_total = preferred.iter().sum::<f32>();
+    // Trim padding first when the header is close to its minimum width.
+    let padding = ((available - minimum_total) / (preferred_total - minimum_total)).clamp(0.0, 1.0);
+    std::array::from_fn(|index| minimum[index] + (preferred[index] - minimum[index]) * padding)
+}
+
+#[cfg(test)]
+mod header_layout_tests {
+    use super::*;
+
+    #[test]
+    fn enlarged_settings_labels_fit_beside_the_home_button() -> windows::core::Result<()> {
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        for percent in [MIN_FONT_PERCENT, 110, MAX_FONT_PERCENT] {
+            let font = make_font(
+                &dwrite, ui_font_family(&dwrite), 12.5 * percent as f32 / 100.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, true,
+            )?;
+            let labels = measure_settings_labels(&dwrite, &font);
+            for panel_width in [MIN_PANEL_WIDTH_DIP, 375.0] {
+                let widths = settings_tab_widths(labels, panel_width);
+                for (width, label) in widths.into_iter().zip(labels) {
+                    assert!(width >= label + 4.0, "{percent}% at {panel_width} DIP");
+                }
+                let right = TAB_LEFT + widths.iter().sum::<f32>() + 2.0;
+                assert!(right <= panel_width - HOME_BUTTON_INSET - TAB_BUTTON_GAP + 0.01);
+                if percent == MAX_FONT_PERCENT {
+                    assert!(widths[SettingsPage::Hotkeys as usize] > 45.0);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

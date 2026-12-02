@@ -28,7 +28,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, InvalidateRect, MonitorFromPoint, UpdateWindow,
@@ -38,6 +38,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
     IsWindowVisible, KillTimer, LoadCursorW, RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetTimer,
@@ -267,6 +268,19 @@ pub fn init_osd() -> windows::core::Result<()> {
 }
 
 pub fn show_osd(notice: Notice, theme_mode: ThemeMode, material: BackgroundMaterial) {
+    // A topmost overlay can disrupt exclusive presentation even when it never takes focus.
+    if exclusive_fullscreen() {
+        let window = OSD_STATE.with_borrow(|cell| cell.as_ref().map(|state| state.hwnd));
+        if let Some(hwnd) = window {
+            unsafe {
+                if IsWindowVisible(hwnd).as_bool() {
+                    hide_osd(hwnd);
+                }
+            }
+        }
+        return;
+    }
+
     let is_volume = notice.is_volume();
     let (width, height) = notice.size();
     let (position, duration_ms) = match &notice {
@@ -351,12 +365,10 @@ pub fn show_osd(notice: Notice, theme_mode: ThemeMode, material: BackgroundMater
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         if applied.is_some() {
-            // Let DWM commit the new backdrop before painting the first frame.
-            let _ = DwmFlush();
+            // Repaint after DWM has had a chance to commit the changed backdrop.
             let _ = SetTimer(hwnd, OSD_REPAINT_TIMER_ID, 32, None);
         }
         let _ = InvalidateRect(hwnd, None, false);
-        let _ = UpdateWindow(hwnd);
         if fade_in {
             start_fade(hwnd, FadeDirection::In);
         }
@@ -369,6 +381,11 @@ pub fn show_osd(notice: Notice, theme_mode: ThemeMode, material: BackgroundMater
             schedule_hide(hwnd, duration_ms + fade_remaining);
         }
     }
+}
+
+fn exclusive_fullscreen() -> bool {
+    // QUNS_BUSY also covers borderless fullscreen windows and presentations.
+    unsafe { SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN) }
 }
 
 fn fit_to_work_area(position: VolumeOsdPosition, work: RECT, width: i32, height: i32) -> VolumeOsdPosition {

@@ -728,36 +728,72 @@ impl AppState {
 
     fn prepare_cycle_next(&mut self, tab: AudioTab) -> UiActions {
         let release_capture = self.finish_drags();
-        let mut actions = UiActions {
+        self.audio.cycle_next_device(
+            tab,
+            &self.config.hidden_devices,
+            self.config.sync_communications,
+            self.config.show_osd,
+        );
+        UiActions {
             release_capture,
             repaint: release_capture,
             ..Default::default()
-        };
-        let sync = self.config.sync_communications;
-        if let Some(dev) = self
-            .audio
-            .cycle_next_device(tab, &self.config.hidden_devices, sync)
-        {
-            self.refresh_tray();
-            if self.config.show_osd {
-                let name = if dev.subtitle.trim().is_empty() { dev.name } else { dev.subtitle };
-                actions.osd = Some((
-                    osd::Notice::Device { name, kind: dev.kind, tab, hold_ms: self.config.popup_hold_ms(PopupKind::Device) },
-                    self.config.theme_mode,
-                    self.config.background_material,
-                ));
-            }
-            let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-            if visible {
-                if tab == AudioTab::Capture {
-                    self.sync_mic_monitor(true);
-                }
-                actions.resize = Some((self.compute_panel_layout(), false));
-                actions.start_anim = true;
-                actions.repaint = true;
-            }
         }
-        actions
+    }
+
+    fn handle_audio_change(&mut self, visible: bool) -> UiActions {
+        let changes = self.audio.take_changes();
+        let topology = changes.device_list_changed();
+        let release_capture = (topology || changes.defaults_changed(AudioTab::Playback))
+            && self.finish_drags();
+        let (playback_changed, capture_changed) = if topology {
+            self.audio.refresh();
+            (true, true)
+        } else {
+            (
+                changes.defaults_changed(AudioTab::Playback) && self.audio.refresh_defaults(AudioTab::Playback),
+                changes.defaults_changed(AudioTab::Capture) && self.audio.refresh_defaults(AudioTab::Capture),
+            )
+        };
+        if capture_changed {
+            self.sync_mic_monitor(visible);
+        }
+        if playback_changed {
+            self.refresh_tray();
+        }
+        let mixer_visible = visible && playback_changed && self.panel.mixer_visible();
+        let previous_mixer_count = self.panel.mixer_rows.len();
+        let mixer_changed = mixer_visible && self.refresh_mixer();
+        let layout_changed = topology || previous_mixer_count != self.panel.mixer_rows.len();
+        let panel_changed = visible && (topology || mixer_changed || match self.panel.active_tab {
+            AudioTab::Playback => playback_changed,
+            AudioTab::Capture => capture_changed,
+        });
+        let osd = changes.notice.and_then(|(tab, id)| {
+            if !self.config.show_osd {
+                return None;
+            }
+            let device = self.audio.devices_for(tab).iter().find(|d| d.id == id && d.is_default)?;
+            let name = if device.subtitle.trim().is_empty() { &device.name } else { &device.subtitle };
+            Some((
+                osd::Notice::Device {
+                    name: name.clone(),
+                    kind: device.kind,
+                    tab,
+                    hold_ms: self.config.popup_hold_ms(PopupKind::Device),
+                },
+                self.config.theme_mode,
+                self.config.background_material,
+            ))
+        });
+        UiActions {
+            resize: (visible && layout_changed).then(|| (self.compute_panel_layout(), false)),
+            release_capture,
+            start_anim: panel_changed || (visible && release_capture),
+            repaint: panel_changed || (visible && release_capture),
+            osd,
+            ..Default::default()
+        }
     }
 
     fn apply_theme_mode(&mut self, mode: ThemeMode) -> UiActions {
@@ -859,12 +895,7 @@ impl AppState {
                 actions.repaint = true;
             }
             HitTarget::DeviceRow(id) => {
-                let sync = self.config.sync_communications;
-                self.audio.set_default_device(&id, sync);
-                self.sync_mic_monitor(true);
-                self.refresh_tray();
-                actions.start_anim = true;
-                actions.repaint = true;
+                self.audio.set_default_device(self.panel.active_tab, id, self.config.sync_communications);
             }
             HitTarget::MuteButton => {
                 self.audio.toggle_mute(self.panel.active_tab);
@@ -1143,12 +1174,7 @@ impl AppState {
         } else if vk == VK_RETURN.0 as u32 {
             if let Some(idx) = self.panel.selected_index {
                 if let Some(id) = visible_ids.get(idx) {
-                    let sync = self.config.sync_communications;
-                    self.audio.set_default_device(id, sync);
-                    self.sync_mic_monitor(true);
-                    self.refresh_tray();
-                    actions.start_anim = true;
-                    actions.repaint = true;
+                    self.audio.set_default_device(self.panel.active_tab, id.clone(), self.config.sync_communications);
                 }
             }
         } else if vk == VK_LEFT.0 as u32 && self.panel.active_tab == AudioTab::Playback {
@@ -1432,7 +1458,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     };
                 }
                 let raw_mic = if app.panel.is_mic_live_active() {
-                    app.audio.poll_mic_peak()
+                    app.audio.mic_peak()
                 } else {
                     0.0
                 };
@@ -1537,9 +1563,7 @@ unsafe extern "system" fn panel_wnd_proc(
                         .nth(idx)
                         .map(|d| d.id.clone());
                     if let Some(dev_id) = dev_id {
-                        let sync = app.config.sync_communications;
-                        app.audio.set_default_device(&dev_id, sync);
-                        app.refresh_tray();
+                        app.audio.set_default_device(AudioTab::Playback, dev_id, app.config.sync_communications);
                     }
                     UiActions::default()
                 }
@@ -1580,27 +1604,7 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_APP_AUDIO_CHANGED => {
             let visible = IsWindowVisible(hwnd).as_bool();
-            let actions = with_app(|app| {
-                let release_capture = app.finish_drags();
-                app.audio.refresh();
-                if visible && app.panel.mixer_visible() {
-                    app.refresh_mixer();
-                }
-                app.sync_mic_monitor(visible);
-                app.refresh_tray();
-                if visible {
-                    UiActions {
-                        resize: Some((app.compute_panel_layout(), false)),
-                        release_capture,
-                        start_anim: true,
-                        repaint: true,
-                        ..Default::default()
-                    }
-                } else {
-                    UiActions::default()
-                }
-            });
-            if let Some(a) = actions {
+            if let Some(a) = with_app(|app| app.handle_audio_change(visible)) {
                 run_actions(hwnd, a);
             }
             LRESULT(0)

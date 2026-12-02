@@ -1,7 +1,10 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use crate::volume_preview::VolumePreview;
 use windows::core::{implement, GUID, HRESULT, IUnknown, Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
@@ -10,13 +13,17 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_AUDIO_CHANGED: u32 = 0x8000 + 20; // WM_APP + 20
+const PLAYBACK_CHANGED: u32 = 1;
+const CAPTURE_CHANGED: u32 = 2;
+const DEVICE_LIST_CHANGED: u32 = 4;
 
 // Standard Windows Property Keys
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -96,6 +103,22 @@ pub enum AudioTab {
     Capture,
 }
 
+impl AudioTab {
+    fn flow(self) -> EDataFlow {
+        match self {
+            Self::Playback => eRender,
+            Self::Capture => eCapture,
+        }
+    }
+
+    fn change_flag(self) -> u32 {
+        match self {
+            Self::Playback => PLAYBACK_CHANGED,
+            Self::Capture => CAPTURE_CHANGED,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioDevice {
     pub id: String,
@@ -113,56 +136,82 @@ pub struct VolumeState {
     pub available: bool,
 }
 
-#[implement(IMMNotificationClient)]
-struct AudioNotificationClient {
-    hwnd: isize,
+struct AudioUpdates {
+    hwnd: usize,
+    pending: Mutex<AudioChanges>,
 }
 
-impl AudioNotificationClient {
-    fn notify(&self) {
-        if self.hwnd != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(self.hwnd as *mut c_void),
-                    WM_APP_AUDIO_CHANGED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+impl AudioUpdates {
+    fn notify(&self, flags: u32) {
+        self.publish(flags, None);
+    }
+
+    fn publish(&self, flags: u32, notice: Option<(AudioTab, String)>) {
+        let mut pending = self.pending.lock().unwrap();
+        // A single switch can change several roles. Merge notifications that are
+        // already waiting for the window to read them.
+        let already_posted = pending.flags != 0;
+        pending.flags |= flags;
+        if let Some(notice) = notice {
+            pending.notice = Some(notice);
+        }
+        if !already_posted {
+            let result = unsafe {
+                PostMessageW(HWND(self.hwnd as _), WM_APP_AUDIO_CHANGED, WPARAM(0), LPARAM(0))
+            };
+            if result.is_err() {
+                *pending = AudioChanges::default();
             }
         }
     }
 }
 
+#[implement(IMMNotificationClient)]
+struct AudioNotificationClient {
+    updates: Arc<AudioUpdates>,
+}
+
 impl IMMNotificationClient_Impl for AudioNotificationClient_Impl {
     fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
-        self.notify();
+        self.updates.notify(DEVICE_LIST_CHANGED);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-        self.notify();
+        self.updates.notify(DEVICE_LIST_CHANGED);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-        self.notify();
+        self.updates.notify(DEVICE_LIST_CHANGED);
         Ok(())
     }
 
     fn OnDefaultDeviceChanged(
         &self,
-        _flow: EDataFlow,
-        _role: ERole,
+        flow: EDataFlow,
+        role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
-        self.notify();
+        if role == eConsole || role == eCommunications {
+            if flow == eRender {
+                self.updates.notify(PLAYBACK_CHANGED);
+            } else if flow == eCapture {
+                self.updates.notify(CAPTURE_CHANGED);
+            }
+        }
         Ok(())
     }
 
-    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
-        // Ignore noisy property events unless friendly name or form factor changed
-        if _key.fmtid == PKEY_DEVICE_FRIENDLY_NAME.fmtid || _key.fmtid == PKEY_AUDIO_ENDPOINT_FORM_FACTOR.fmtid {
-            self.notify();
+    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
+        let displayed_properties = [
+            PKEY_DEVICE_FRIENDLY_NAME,
+            PKEY_DEVICE_DESC,
+            PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
+            PKEY_AUDIO_ENDPOINT_FORM_FACTOR,
+        ];
+        if displayed_properties.iter().any(|p| p.fmtid == key.fmtid && p.pid == key.pid) {
+            self.updates.notify(DEVICE_LIST_CHANGED);
         }
         Ok(())
     }
@@ -175,7 +224,6 @@ const WAVE_FMT_IEEE_FLOAT: u16 = 3;
 const WAVE_FMT_EXTENSIBLE: u16 = 0xFFFE;
 
 struct MicMonitor {
-    device_id: String,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     meter: Option<IAudioMeterInformation>,
@@ -185,7 +233,7 @@ struct MicMonitor {
 }
 
 impl MicMonitor {
-    fn start(dev: &IMMDevice, device_id: String) -> Option<Self> {
+    fn start(dev: &IMMDevice) -> Option<Self> {
         unsafe {
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
             let mix_ptr = client.GetMixFormat().ok()?;
@@ -216,7 +264,6 @@ impl MicMonitor {
             client.Start().ok()?;
 
             Some(Self {
-                device_id,
                 client,
                 capture,
                 meter,
@@ -227,11 +274,11 @@ impl MicMonitor {
         }
     }
 
-    fn poll_peak(&self) -> f32 {
+    fn poll_peak(&self) -> windows::core::Result<f32> {
         let mut peak = 0.0f32;
         unsafe {
             loop {
-                let packet_len = self.capture.GetNextPacketSize().unwrap_or(0);
+                let packet_len = self.capture.GetNextPacketSize()?;
                 if packet_len == 0 {
                     break;
                 }
@@ -304,11 +351,11 @@ impl MicMonitor {
         }
         // Subtle perceptual curve so normal speaking voice bounces expressively
         let clamped = peak.clamp(0.0, 1.0);
-        if clamped > 0.001 {
+        Ok(if clamped > 0.001 {
             clamped.powf(0.62).clamp(0.0, 1.0)
         } else {
             0.0
-        }
+        })
     }
 }
 
@@ -320,10 +367,154 @@ impl Drop for MicMonitor {
     }
 }
 
+enum SwitchTarget {
+    Device(String),
+    Next(Vec<String>),
+}
+
+struct DeviceSwitch {
+    tab: AudioTab,
+    target: SwitchTarget,
+    sync_communications: bool,
+    show_notice: bool,
+}
+
+enum AudioCommand {
+    Switch(DeviceSwitch),
+    Monitor(Option<String>),
+}
+
+struct AudioWorker {
+    commands: mpsc::Sender<AudioCommand>,
+    peak: Arc<AtomicU32>,
+}
+
+impl AudioWorker {
+    fn new(updates: Arc<AudioUpdates>) -> windows::core::Result<Self> {
+        let (commands, receiver) = mpsc::channel();
+        let (ready, initialized) = mpsc::sync_channel(1);
+        let peak = Arc::new(AtomicU32::new(0));
+        let worker_peak = peak.clone();
+        std::thread::Builder::new()
+            .name("audio-devices".into())
+            .spawn(move || unsafe {
+                let com = CoInitializeEx(None, COINIT_MULTITHREADED).ok();
+                if com.is_err() {
+                    let _ = ready.send(com);
+                    return;
+                }
+                match CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                    Ok(enumerator) => {
+                        let _ = ready.send(Ok(()));
+                        run_audio_worker(&enumerator, receiver, &updates, &worker_peak);
+                    }
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                    }
+                }
+                CoUninitialize();
+            })
+            .map_err(|err| windows::core::Error::new(E_FAIL, err.to_string()))?;
+        initialized
+            .recv()
+            .map_err(|_| windows::core::Error::from_hresult(E_FAIL))??;
+        Ok(Self { commands, peak })
+    }
+}
+
+fn run_audio_worker(
+    enumerator: &IMMDeviceEnumerator,
+    commands: mpsc::Receiver<AudioCommand>,
+    updates: &AudioUpdates,
+    peak: &AtomicU32,
+) {
+    let mut monitor: Option<MicMonitor> = None;
+    let mut monitor_id: Option<String> = None;
+    loop {
+        let command = if let Some(id) = &monitor_id {
+            let delay = if monitor.is_some() { 10 } else { 250 };
+            match commands.recv_timeout(Duration::from_millis(delay)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(active) = &monitor {
+                        match active.poll_peak() {
+                            Ok(value) => peak.store(value.to_bits(), Ordering::Relaxed),
+                            Err(_) => {
+                                peak.store(0, Ordering::Relaxed);
+                                monitor = None;
+                            }
+                        }
+                    } else {
+                        monitor = open_mic_monitor(enumerator, id);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let Ok(command) = commands.recv() else { return };
+            command
+        };
+        match command {
+            AudioCommand::Monitor(id) => {
+                peak.store(0, Ordering::Relaxed);
+                drop(monitor.take());
+                monitor = id.as_deref().and_then(|id| open_mic_monitor(enumerator, id));
+                monitor_id = id;
+            }
+            AudioCommand::Switch(request) => {
+                let tab = request.tab;
+                let id = match request.target {
+                    SwitchTarget::Device(id) => id,
+                    SwitchTarget::Next(ids) => {
+                        let current = get_default_id(enumerator, tab.flow(), eConsole);
+                        let next = ids.iter().position(|id| Some(id) == current.as_ref())
+                            .map_or(0, |index| index + 1);
+                        let Some(id) = ids.get(next).or_else(|| ids.first()) else { continue };
+                        id.clone()
+                    }
+                };
+                let switched = set_default_endpoint_com(&id, request.sync_communications);
+                // Reconcile even after partial failures or if Windows sent no notification.
+                let notice = (switched && request.show_notice).then_some((tab, id));
+                updates.publish(tab.change_flag(), notice);
+            }
+        }
+    }
+}
+
+fn open_mic_monitor(enumerator: &IMMDeviceEnumerator, id: &str) -> Option<MicMonitor> {
+    let device = unsafe { enumerator.GetDevice(&windows::core::HSTRING::from(id)).ok()? };
+    MicMonitor::start(&device)
+}
+
+fn get_default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role).ok()? };
+    device_id(&device)
+}
+
+#[derive(Default)]
+pub struct AudioChanges {
+    flags: u32,
+    pub notice: Option<(AudioTab, String)>,
+}
+
+impl AudioChanges {
+    pub fn device_list_changed(&self) -> bool {
+        self.flags & DEVICE_LIST_CHANGED != 0
+    }
+
+    pub fn defaults_changed(&self, tab: AudioTab) -> bool {
+        self.flags & tab.change_flag() != 0
+    }
+}
+
 pub struct AudioManager {
     enumerator: IMMDeviceEnumerator,
     client: Option<IMMNotificationClient>,
-    mic_monitor: Option<MicMonitor>,
+    updates: Arc<AudioUpdates>,
+    worker: AudioWorker,
+    monitored_mic: Option<String>,
     playback_endpoint: Option<IAudioEndpointVolume>,
     volume_preview: VolumePreview,
     pub playback_devices: Vec<AudioDevice>,
@@ -337,16 +528,20 @@ impl AudioManager {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let client: IMMNotificationClient = AudioNotificationClient {
-                hwnd: notify_hwnd.0 as isize,
-            }
-            .into();
+            let updates = Arc::new(AudioUpdates {
+                hwnd: notify_hwnd.0 as usize,
+                pending: Mutex::default(),
+            });
+            let worker = AudioWorker::new(updates.clone())?;
+            let client: IMMNotificationClient = AudioNotificationClient { updates: updates.clone() }.into();
             let _ = enumerator.RegisterEndpointNotificationCallback(&client);
 
             let mut mgr = Self {
                 enumerator,
                 client: Some(client),
-                mic_monitor: None,
+                updates,
+                worker,
+                monitored_mic: None,
                 playback_endpoint: None,
                 volume_preview: VolumePreview::default(),
                 playback_devices: Vec::new(),
@@ -371,39 +566,64 @@ impl AudioManager {
         self.capture_volume = Self::read_volume(self.default_volume_endpoint(eCapture).as_ref());
     }
 
-    pub fn ensure_mic_monitor(&mut self) {
-        let target_id = self.get_default_id(eCapture, eConsole);
-        match (&self.mic_monitor, &target_id) {
-            (Some(mon), Some(id)) if mon.device_id == *id => return,
-            (_, None) => {
-                self.mic_monitor = None;
-                return;
-            }
-            _ => {}
+    pub fn take_changes(&self) -> AudioChanges {
+        std::mem::take(&mut *self.updates.pending.lock().unwrap())
+    }
+
+    pub fn refresh_defaults(&mut self, tab: AudioTab) -> bool {
+        let flow = tab.flow();
+        let default = unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok() };
+        let default_id = default.as_ref().and_then(device_id);
+        let communications_id = get_default_id(&self.enumerator, flow, eCommunications);
+        let devices = match tab {
+            AudioTab::Playback => &mut self.playback_devices,
+            AudioTab::Capture => &mut self.capture_devices,
+        };
+        let mut default_changed = false;
+        let mut comm_changed = false;
+        for device in devices {
+            let is_default = default_id.as_deref() == Some(device.id.as_str());
+            let is_default_comm = communications_id.as_deref() == Some(device.id.as_str());
+            default_changed |= device.is_default != is_default;
+            comm_changed |= device.is_default_comm != is_default_comm;
+            device.is_default = is_default;
+            device.is_default_comm = is_default_comm;
         }
-        self.mic_monitor = None;
-        if let Some(id) = target_id {
-            unsafe {
-                if let Ok(dev) = self.enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
-                    self.mic_monitor = MicMonitor::start(&dev, id);
+        if default_changed {
+            let endpoint = default.and_then(|device| unsafe { device.Activate(CLSCTX_ALL, None).ok() });
+            match tab {
+                AudioTab::Playback => {
+                    self.playback_volume = Self::read_volume(endpoint.as_ref());
+                    self.playback_endpoint = endpoint;
                 }
+                AudioTab::Capture => self.capture_volume = Self::read_volume(endpoint.as_ref()),
             }
         }
+        default_changed || comm_changed
+    }
+
+    pub fn ensure_mic_monitor(&mut self) {
+        let id = self.capture_devices.iter().find(|device| device.is_default)
+            .map(|device| device.id.clone());
+        self.set_monitored_mic(id);
     }
 
     pub fn stop_mic_monitor(&mut self) {
-        self.mic_monitor = None;
+        self.set_monitored_mic(None);
     }
 
-    pub fn poll_mic_peak(&mut self) -> f32 {
+    fn set_monitored_mic(&mut self, id: Option<String>) {
+        if self.monitored_mic != id {
+            let _ = self.worker.commands.send(AudioCommand::Monitor(id.clone()));
+            self.monitored_mic = id;
+        }
+    }
+
+    pub fn mic_peak(&self) -> f32 {
         if self.capture_volume.muted || !self.capture_volume.available {
             return 0.0;
         }
-        self.ensure_mic_monitor();
-        self.mic_monitor
-            .as_ref()
-            .map(|m| m.poll_peak())
-            .unwrap_or(0.0)
+        f32::from_bits(self.worker.peak.load(Ordering::Relaxed))
     }
 
     pub fn devices_for(&self, tab: AudioTab) -> &[AudioDevice] {
@@ -428,16 +648,9 @@ impl AudioManager {
             .unwrap_or_else(|| "无播放设备".to_string())
     }
 
-    fn get_default_id(&self, flow: EDataFlow, role: ERole) -> Option<String> {
-        unsafe {
-            let dev = self.enumerator.GetDefaultAudioEndpoint(flow, role).ok()?;
-            device_id(&dev)
-        }
-    }
-
     fn enumerate_flow(&self, flow: EDataFlow) -> Vec<AudioDevice> {
-        let default_id = self.get_default_id(flow, eConsole);
-        let default_comm_id = self.get_default_id(flow, eCommunications);
+        let default_id = get_default_id(&self.enumerator, flow, eConsole);
+        let default_comm_id = get_default_id(&self.enumerator, flow, eCommunications);
 
         let mut list = Vec::new();
         unsafe {
@@ -561,41 +774,38 @@ impl AudioManager {
         }
     }
 
-    pub fn set_default_device(&mut self, device_id: &str, sync_communications: bool) -> bool {
-        let ok = set_default_endpoint_com(device_id, sync_communications);
-        if ok {
-            self.refresh();
-        }
-        ok
+    pub fn set_default_device(&self, tab: AudioTab, id: String, sync_communications: bool) {
+        let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
+            tab,
+            target: SwitchTarget::Device(id),
+            sync_communications,
+            show_notice: false,
+        }));
     }
 
-    /// Cycle to the next visible device in the requested direction.
     pub fn cycle_next_device(
-        &mut self,
+        &self,
         tab: AudioTab,
         hidden_ids: &std::collections::HashSet<String>,
         sync_communications: bool,
-    ) -> Option<AudioDevice> {
-        self.refresh();
-        let visible: Vec<&AudioDevice> = self
+        show_notice: bool,
+    ) {
+        let ids: Vec<String> = self
             .devices_for(tab)
             .iter()
             .filter(|d| !hidden_ids.contains(&d.id))
+            .map(|d| d.id.clone())
             .collect();
-        if visible.is_empty() {
-            return None;
-        }
-        let next_idx = match visible.iter().position(|d| d.is_default) {
-            Some(idx) => (idx + 1) % visible.len(),
-            None => 0,
-        };
-        let target = (*visible[next_idx]).clone();
-        if self.set_default_device(&target.id, sync_communications) {
-            Some(target)
-        } else {
-            None
+        if !ids.is_empty() {
+            let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
+                tab,
+                target: SwitchTarget::Next(ids),
+                sync_communications,
+                show_notice,
+            }));
         }
     }
+
 }
 
 impl Drop for AudioManager {
