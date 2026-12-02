@@ -178,3 +178,10 @@ cargo build --release --locked
 ```
 
 编译产物位于 `target\release\QuickAudioSwitcher.exe`。如果使用 MinGW 时链接器无法处理中文路径，可克隆至纯英文路径或通过 `--target-dir` 指定纯英文构建目录。
+
+---
+
+## 🔗 友情链接
+
+- **[LINUX DO](https://linux.do/)** — 新的理想型社区，真诚、友善、团结、专业，共建你我引以为荣之社区。
+
