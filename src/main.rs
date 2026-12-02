@@ -90,6 +90,7 @@ struct AppState {
     config: AppConfig,
     panel: PanelView,
     updater: updater::Updater,
+    confirming_update: bool,
     resize_start: Option<RECT>,
     mixer: SessionMixer,
     mixer_drag: Option<MixerDrag>,
@@ -365,6 +366,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
             config,
             panel,
             updater: updater::Updater::default(),
+            confirming_update: false,
             resize_start: None,
             mixer: SessionMixer::default(),
             mixer_drag: None,
@@ -636,6 +638,9 @@ impl AppState {
     }
 
     fn prepare_toggle_panel(&mut self) -> UiActions {
+        if self.confirming_update {
+            return UiActions::default();
+        }
         if panel_is_open(self.hwnd) {
             self.prepare_hide_panel()
         } else {
@@ -1197,19 +1202,56 @@ unsafe extern "system" fn panel_wnd_proc(
             if let Some(repaint) = with_app(|app| {
                 if !app.config.auto_check_updates { return false; }
                 let _ = SetTimer(hwnd, UPDATE_TIMER, 3_600_000, None);
-                app.updater.check(hwnd, &mut app.panel.update_status, false)
+                !app.confirming_update && app.updater.check(hwnd, &mut app.panel.update_status, false)
             }) {
                 if repaint && panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
             }
             LRESULT(0)
         }
         updater::WM_UPDATE_READY => {
-            let changed = with_app(|app| app.updater.finish(hwnd, &mut app.panel.update_status, app.config.auto_download_updates));
-            if with_app(|app| matches!(app.panel.update_status, updater::Status::InstallReady)) == Some(true) {
+            let result = with_app(|app| {
+                if !app.updater.finish(hwnd, &mut app.panel.update_status, app.config.auto_download_updates) {
+                    return None;
+                }
+                match &app.panel.update_status {
+                    updater::Status::InstallReady => Some((true, None)),
+                    updater::Status::Downloaded(update, _)
+                        if !app.confirming_update && app.config.deferred_update_tag.as_deref() != Some(&update.tag) =>
+                    {
+                        app.confirming_update = true;
+                        Some((false, Some(update.tag.clone())))
+                    }
+                    _ => Some((false, None)),
+                }
+            }).flatten();
+            let Some((install_ready, prompt_tag)) = result else { return LRESULT(0); };
+            if install_ready {
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
-            if changed == Some(true) && panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
+            if panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
+            if let Some(tag) = prompt_tag {
+                // The modal dialog dispatches window messages, so no APP borrow may span this call.
+                let answer = updater::confirm_install(hwnd, &tag);
+                let installing = with_app(|app| {
+                    app.confirming_update = false;
+                    if !matches!(&app.panel.update_status, updater::Status::Downloaded(update, _) if update.tag == tag) {
+                        return false;
+                    }
+                    match answer {
+                        Some(true) => app.updater.install(hwnd, &mut app.panel.update_status),
+                        Some(false) => {
+                            app.config.deferred_update_tag = Some(tag);
+                            app.config.save();
+                            false
+                        }
+                        None => false,
+                    }
+                });
+                if installing == Some(true) && panel_is_open(hwnd) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TRAY_PIN_TIMER => {
@@ -1547,6 +1589,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let result = DefWindowProcW(hwnd, msg, wparam, lparam);
             if state == WA_INACTIVE && IsWindowVisible(hwnd).as_bool() {
                 if let Some(a) = with_app(|app| {
+                    if app.confirming_update { return UiActions::default(); }
                     app.last_deactivate = Some(Instant::now());
                     app.prepare_hide_panel()
                 }) {

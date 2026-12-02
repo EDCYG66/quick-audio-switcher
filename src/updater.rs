@@ -12,7 +12,10 @@ use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
     BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, PostMessageW, IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_OKCANCEL,
+    MB_SETFOREGROUND,
+};
 
 pub const AUTHOR: &str = env!("CARGO_PKG_AUTHORS");
 pub const PROJECT_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -80,7 +83,7 @@ impl Status {
 }
 
 enum ResultMessage {
-    Checked(UpdateResult<Option<Update>>),
+    Checked(UpdateResult<Option<(Update, Option<PathBuf>)>>),
     Downloaded(UpdateResult<PathBuf>),
     Prepared(Update, PathBuf, UpdateResult<()>),
 }
@@ -112,7 +115,12 @@ impl Updater {
             return false;
         }
         self.last_check = Some(Instant::now());
-        *status = if self.start(hwnd, || ResultMessage::Checked(check_release())) {
+        *status = if self.start(hwnd, || ResultMessage::Checked(check_release().map(|update| {
+            update.map(|update| {
+                let cached = cached_package(&update);
+                (update, cached)
+            })
+        }))) {
             Status::Checking
         } else { Status::CheckFailed("无法启动更新检查") };
         true
@@ -136,7 +144,8 @@ impl Updater {
         *status = match result {
             ResultMessage::Prepared(_, _, Ok(())) => Status::InstallReady,
             ResultMessage::Prepared(update, path, Err(reason)) => Status::InstallFailed(update, path, reason),
-            ResultMessage::Checked(Ok(Some(update))) => Status::Available(update),
+            ResultMessage::Checked(Ok(Some((update, Some(path))))) => Status::Downloaded(update, path),
+            ResultMessage::Checked(Ok(Some((update, None)))) => Status::Available(update),
             ResultMessage::Checked(Ok(None)) => Status::Current,
             ResultMessage::Checked(Err(message)) => Status::CheckFailed(message),
             ResultMessage::Downloaded(result) => {
@@ -166,6 +175,20 @@ impl Updater {
         }
         *status = Status::InstallFailed(update.clone(), path.to_owned(), "无法启动安装任务");
         true
+    }
+}
+
+pub fn confirm_install(hwnd: HWND, tag: &str) -> Option<bool> {
+    let message = HSTRING::from(format!(
+        "QuickAudioSwitcher {tag} 已下载并通过校验。\n\n是否现在安装并重启？可以选择「取消」，稍后在设置里安装。"
+    ));
+    match unsafe {
+        MessageBoxW(hwnd, &message, w!("QuickAudioSwitcher 更新"),
+            MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2 | MB_SETFOREGROUND)
+    } {
+        IDOK => Some(true),
+        IDCANCEL => Some(false),
+        _ => None,
     }
 }
 
@@ -226,21 +249,30 @@ fn check_release() -> UpdateResult<Option<Update>> {
 }
 
 fn download_release(update: &Update) -> UpdateResult<PathBuf> {
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or("无法定位本机下载目录")?;
-    let directory = root.join("QuickAudioSwitcher").join("updates").join(&update.tag);
-    fs::create_dir_all(&directory).map_err(|_| "无法创建本机下载目录")?;
-    let destination = directory.join(X64_ASSET);
-    if let Ok(file) = File::open(&destination) {
-        let mut bytes = Vec::new();
-        if file.take(update.size as u64 + 1).read_to_end(&mut bytes).is_ok() && valid_asset(update, &bytes) {
-            return Ok(destination);
-        }
-    }
+    let destination = package_path(update).ok_or("无法定位本机下载目录")?;
+    let directory = destination.parent().ok_or("无法定位本机下载目录")?;
+    fs::create_dir_all(directory).map_err(|_| "无法创建本机下载目录")?;
+    if package_is_valid(update, &destination) { return Ok(destination); }
     let repository = repository_path()?;
     let bytes = https_get("github.com", &format!("/{repository}/releases/download/{}/{X64_ASSET}", update.tag), update.size)?;
     if !valid_asset(update, &bytes) { return Err("下载包校验失败，请重新检查更新"); }
-    save_package(&directory, &destination, &bytes)?;
+    save_package(directory, &destination, &bytes)?;
     Ok(destination)
+}
+
+fn package_path(update: &Update) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(root.join("QuickAudioSwitcher").join("updates").join(&update.tag).join(X64_ASSET))
+}
+
+fn package_is_valid(update: &Update, path: &Path) -> bool {
+    let mut bytes = Vec::new();
+    File::open(path).and_then(|file| file.take(update.size as u64 + 1).read_to_end(&mut bytes)).is_ok()
+        && valid_asset(update, &bytes)
+}
+
+fn cached_package(update: &Update) -> Option<PathBuf> {
+    package_path(update).filter(|path| package_is_valid(update, path))
 }
 
 pub(crate) fn valid_asset(update: &Update, bytes: &[u8]) -> bool {

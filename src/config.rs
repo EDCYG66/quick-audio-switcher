@@ -240,6 +240,8 @@ pub struct AppConfig {
     pub show_volume_osd: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_update_tag: Option<String>,
     pub panel_size: Option<PanelSize>,
     pub font_percent: u32,
     device_osd_hold_ms: u32,
@@ -268,6 +270,7 @@ impl Default for AppConfig {
             show_volume_osd: true,
             auto_check_updates: false,
             auto_download_updates: false,
+            deferred_update_tag: None,
             panel_size: None,
             font_percent: 100,
             device_osd_hold_ms: PopupKind::Device.default_hold_ms(),
