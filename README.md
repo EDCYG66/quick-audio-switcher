@@ -57,11 +57,4 @@ cargo build --release --locked
 
 生成的文件是 `target\release\QuickAudioSwitcher.exe`。如果使用 MinGW 时链接器无法处理路径，可从纯英文路径克隆或用 `--target-dir` 指定一个纯英文构建目录。
 
-## GitHub 发布
 
-1. 更新 `Cargo.toml` 与 `Cargo.lock` 中的版本号。修复使用补丁版本，兼容的新功能使用次版本，重大不兼容变更使用主版本。
-2. 运行 `cargo test --release --locked` 和 `cargo build --release --locked`，并在目标 Windows 版本上验证启动、检查更新和当次改动。
-3. 将源码提交推送到 GitHub，为同一提交打 `vX.Y.Z` 标签并发布正式 Release。使用固定的附件名 `QuickAudioSwitcher-windows-x64.exe`，附上 SHA-256 校验文件和实测系统信息。
-4. 在上一版的更新页检查新版本，验证能发现、下载并校验附件。
-
-仓库忽略个人 `config.json`、本地构建输出和旧版 EXE 备份。需要灰度验证的版本可先发布为预发行版，正式版更新检查会跳过预发行版。
