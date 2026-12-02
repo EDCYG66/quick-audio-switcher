@@ -59,7 +59,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowRect,
-    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_SETFOREGROUND, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND,
@@ -322,10 +322,12 @@ fn startup_error(message: String) -> ExitCode {
 
 unsafe fn run_app() -> windows::core::Result<()> {
     let hinstance = GetModuleHandleW(None)?;
+    let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
     let wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(panel_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: app_icon,
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         lpszClassName: PANEL_CLASS,
         ..Default::default()

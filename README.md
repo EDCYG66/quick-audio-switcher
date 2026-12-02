@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🔊 QuickAudioSwitcher
+<img src="docs/assets/icon.png" alt="QuickAudioSwitcher Logo" width="96" />
+
+# QuickAudioSwitcher
 
 **极速、超轻量的 Windows 10 / 11 原生音频设备切换工具**
 
