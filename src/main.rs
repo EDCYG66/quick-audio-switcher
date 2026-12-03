@@ -21,7 +21,7 @@ mod wallpaper;
 use audio::{AudioDevice, AudioManager, AudioTab, WM_APP_AUDIO_CHANGED};
 use config::{
     is_autostart_enabled, set_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction,
-    HotkeySpec, PopupKind, ThemeMode, VolumeOsdPosition,
+    HotkeySpec, HotkeyTarget, PopupKind, ThemeMode, VolumeOsdPosition,
 };
 use frame_clock::{FrameClock, WM_APP_FRAME};
 use instance::{Instance, WM_APP_SHOW_PANEL};
@@ -86,11 +86,14 @@ const MIXER_REFRESH_MS: u32 = 600;
 const BACKDROP_REFRESH_MS: u32 = 40;
 const BACKDROP_FINAL_REFRESH_MS: u32 = 110;
 const MAX_PAINT_RETRIES: u8 = 3;
+const TEMP_HOTKEY_TEST_ID: i32 = 999;
+const DEVICE_HOTKEY_ID_BASE: i32 = 1000;
 
 struct AppState {
     hwnd: HWND,
     audio: AudioManager,
     raw_hotkeys: raw_hotkeys::RawHotkeys,
+    device_hotkey_ids: Vec<(i32, String)>,
     config: AppConfig,
     panel: PanelView,
     updater: updater::Updater,
@@ -363,13 +366,15 @@ unsafe fn run_app() -> windows::core::Result<()> {
     let tooltip = format_tooltip(&audio);
     let tray = TrayIcon::new(hwnd, &tooltip, config.pin_tray_icon);
 
-    register_hotkeys(hwnd, &config, &mut panel, None);
+    let mut device_hotkey_ids = Vec::new();
+    register_hotkeys(hwnd, &config, &mut panel, &mut device_hotkey_ids, None);
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
             hwnd,
             audio,
             raw_hotkeys: raw_hotkeys::RawHotkeys::default(),
+            device_hotkey_ids,
             config,
             panel,
             updater: updater::Updater::default(),
@@ -427,7 +432,13 @@ fn format_tooltip(audio: &AudioManager) -> String {
     format!("QuickAudioSwitcher\n{} ({})", name, vol)
 }
 
-fn register_hotkeys(hwnd: HWND, cfg: &AppConfig, panel: &mut PanelView, already_registered: Option<HotkeyAction>) {
+fn register_hotkeys(
+    hwnd: HWND,
+    cfg: &AppConfig,
+    panel: &mut PanelView,
+    device_hotkey_ids: &mut Vec<(i32, String)>,
+    already_registered: Option<HotkeyAction>,
+) {
     panel.unregistered_hotkeys.clear();
     for action in HotkeyAction::ALL {
         if already_registered != Some(action)
@@ -437,6 +448,7 @@ fn register_hotkeys(hwnd: HWND, cfg: &AppConfig, panel: &mut PanelView, already_
             panel.unregistered_hotkeys.push(action);
         }
     }
+    register_device_hotkeys(hwnd, cfg, panel, device_hotkey_ids);
 }
 
 fn register_hotkey(hwnd: HWND, action: HotkeyAction, spec: HotkeySpec) -> windows::core::Result<()> {
@@ -446,10 +458,41 @@ fn register_hotkey(hwnd: HWND, action: HotkeyAction, spec: HotkeySpec) -> window
     Ok(())
 }
 
-fn unregister_hotkeys(hwnd: HWND) {
+fn register_device_hotkeys(
+    hwnd: HWND,
+    cfg: &AppConfig,
+    panel: &mut PanelView,
+    device_hotkey_ids: &mut Vec<(i32, String)>,
+) {
+    unregister_device_hotkeys(hwnd, device_hotkey_ids);
+    panel.unregistered_device_hotkeys.clear();
+    if panel.fullscreen_hotkeys_active {
+        return;
+    }
+    for (idx, (dev_id, &spec)) in cfg.device_hotkeys.iter().enumerate() {
+        if !spec.is_valid() {
+            continue;
+        }
+        let id = DEVICE_HOTKEY_ID_BASE + idx as i32;
+        if unsafe { RegisterHotKey(hwnd, id, spec.win32_modifiers(false), spec.vk) }.is_ok() {
+            device_hotkey_ids.push((id, dev_id.clone()));
+        } else {
+            panel.unregistered_device_hotkeys.insert(dev_id.clone());
+        }
+    }
+}
+
+fn unregister_device_hotkeys(hwnd: HWND, device_hotkey_ids: &mut Vec<(i32, String)>) {
+    for (id, _) in device_hotkey_ids.drain(..) {
+        unsafe { let _ = UnregisterHotKey(hwnd, id); }
+    }
+}
+
+fn unregister_hotkeys(hwnd: HWND, device_hotkey_ids: &mut Vec<(i32, String)>) {
     for action in HotkeyAction::ALL {
         unsafe { let _ = UnregisterHotKey(hwnd, action as i32); }
     }
+    unregister_device_hotkeys(hwnd, device_hotkey_ids);
 }
 
 impl AppState {
@@ -458,43 +501,81 @@ impl AppState {
         self.panel.hotkey_preview = None;
         let was_recording = self.panel.recording_hotkey.take().is_some();
         if was_recording {
-            register_hotkeys(self.hwnd, &self.config, &mut self.panel, None);
+            register_hotkeys(self.hwnd, &self.config, &mut self.panel, &mut self.device_hotkey_ids, None);
         }
         was_recording
     }
 
-    fn record_hotkey(&mut self, action: HotkeyAction) {
-        if self.panel.recording_hotkey == Some(action) {
+    fn record_hotkey(&mut self, target: HotkeyTarget) {
+        if self.panel.recording_hotkey.as_ref() == Some(&target) {
             self.cancel_hotkey_recording();
         } else {
             if self.panel.recording_hotkey.is_none() {
-                unregister_hotkeys(self.hwnd);
+                unregister_hotkeys(self.hwnd, &mut self.device_hotkey_ids);
             }
-            self.panel.recording_hotkey = Some(action);
+            self.panel.recording_hotkey = Some(target);
             self.panel.hotkey_error = None;
             self.panel.hotkey_preview = None;
         }
     }
 
-    fn save_recorded_hotkey(&mut self, action: HotkeyAction, spec: HotkeySpec) {
-        if spec.is_valid() && HotkeyAction::ALL.into_iter()
-            .any(|other| other != action && self.config.hotkey(other) == spec)
-        {
-            self.panel.hotkey_error = Some("此组合键已分配给本工具的其他操作");
+    fn save_recorded_hotkey(&mut self, target: HotkeyTarget, spec: HotkeySpec) {
+        if self.config.has_hotkey_conflict(&target, spec) {
+            self.panel.hotkey_error = Some("此组合键已分配给其他操作或设备");
             return;
         }
-        let uses_raw_input = self.panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action);
-        if !uses_raw_input && register_hotkey(self.hwnd, action, spec).is_err() {
-            self.panel.hotkey_error = Some("此组合键被占用或无法注册，请换一个");
-            return;
+        let uses_raw_input = self.panel.fullscreen_hotkeys_active
+            && match &target {
+                HotkeyTarget::Action(action) => HotkeyAction::AUDIO_SHORTCUTS.contains(action),
+                HotkeyTarget::Device(_) => true,
+            };
+        let mut already_registered = None;
+        if !uses_raw_input && spec.is_valid() {
+            match &target {
+                HotkeyTarget::Action(action) => {
+                    if register_hotkey(self.hwnd, *action, spec).is_err() {
+                        self.panel.hotkey_error = Some("此组合键被占用或无法注册，请换一个");
+                        return;
+                    }
+                    already_registered = Some(*action);
+                }
+                HotkeyTarget::Device(_) => {
+                    if unsafe {
+                        RegisterHotKey(self.hwnd, TEMP_HOTKEY_TEST_ID, spec.win32_modifiers(false), spec.vk)
+                    }
+                    .is_err()
+                    {
+                        self.panel.hotkey_error = Some("此组合键被占用或无法注册，请换一个");
+                        return;
+                    }
+                    unsafe { let _ = UnregisterHotKey(self.hwnd, TEMP_HOTKEY_TEST_ID); }
+                }
+            }
         }
-        self.config.set_hotkey(action, spec);
+        self.config.set_hotkey_target(&target, spec);
         self.config.save();
         self.panel.recording_hotkey = None;
         self.panel.hotkey_error = None;
         self.panel.hotkey_preview = None;
         self.raw_hotkeys = raw_hotkeys::RawHotkeys::default();
-        register_hotkeys(self.hwnd, &self.config, &mut self.panel, Some(action));
+        register_hotkeys(
+            self.hwnd,
+            &self.config,
+            &mut self.panel,
+            &mut self.device_hotkey_ids,
+            already_registered,
+        );
+    }
+
+    fn clear_device_hotkey(&mut self, device_id: &str) {
+        self.panel.recording_hotkey = None;
+        self.panel.hotkey_error = None;
+        self.panel.hotkey_preview = None;
+        unregister_hotkeys(self.hwnd, &mut self.device_hotkey_ids);
+        self.config.set_device_hotkey(device_id, HotkeySpec::none());
+        self.config.save();
+        self.raw_hotkeys = raw_hotkeys::RawHotkeys::default();
+        register_hotkeys(self.hwnd, &self.config, &mut self.panel, &mut self.device_hotkey_ids, None);
     }
 
     fn toggle_fullscreen_hotkeys(&mut self) {
@@ -535,7 +616,45 @@ impl AppState {
                 self.panel.unregistered_hotkeys.push(action);
             }
         }
+        if active {
+            unregister_device_hotkeys(self.hwnd, &mut self.device_hotkey_ids);
+            self.panel.unregistered_device_hotkeys.clear();
+        } else {
+            register_device_hotkeys(self.hwnd, &self.config, &mut self.panel, &mut self.device_hotkey_ids);
+        }
         true
+    }
+
+    fn dispatch_hotkey_target(&mut self, target: HotkeyTarget) -> UiActions {
+        match target {
+            HotkeyTarget::Action(action) => self.dispatch_hotkey(action),
+            HotkeyTarget::Device(device_id) => self.dispatch_device_hotkey(&device_id),
+        }
+    }
+
+    fn dispatch_device_hotkey(&mut self, device_id: &str) -> UiActions {
+        if self.panel.recording_hotkey.is_some() {
+            return UiActions::default();
+        }
+        let tab = self.audio.tab_for_device(device_id).or_else(|| {
+            self.audio.refresh();
+            self.audio.tab_for_device(device_id)
+        });
+        let Some(tab) = tab else {
+            return UiActions::default();
+        };
+        let release_capture = self.finish_drags();
+        self.audio.set_default_device_with_notice(
+            tab,
+            device_id.to_string(),
+            self.config.sync_communications,
+            self.config.show_osd,
+        );
+        UiActions {
+            release_capture,
+            repaint: release_capture,
+            ..Default::default()
+        }
     }
 
     fn dispatch_hotkey(&mut self, action: HotkeyAction) -> UiActions {
@@ -673,6 +792,7 @@ impl AppState {
         self.collapse_mixer();
         self.audio.refresh();
         self.panel.show_settings = false;
+        self.panel.device_popup = None;
         self.panel.supports_tray_pin = tray_pin::supports_icon_promotion();
         self.panel.material_menu_open = false;
         self.panel.anchor_on_pointer_display();
@@ -700,6 +820,7 @@ impl AppState {
         let release_capture = self.finish_drags();
         self.collapse_mixer();
         self.cancel_hotkey_recording();
+        self.panel.device_popup = None;
         self.panel.material_menu_open = false;
         self.audio.stop_mic_monitor();
         self.panel.release_gpu();
@@ -766,8 +887,19 @@ impl AppState {
         let mixer_visible = visible && playback_changed && self.panel.mixer_visible();
         let previous_mixer_count = self.panel.mixer_rows.len();
         let mixer_changed = mixer_visible && self.refresh_mixer();
-        let layout_changed = topology || previous_mixer_count != self.panel.mixer_rows.len();
-        let panel_changed = visible && (topology || mixer_changed || match self.panel.active_tab {
+        let mut popup_changed = false;
+        if let Some(current) = self.panel.device_popup.as_ref() {
+            let next = self.audio.device_details(current.tab, &current.id);
+            if next.is_none() {
+                self.cancel_hotkey_recording();
+            }
+            self.panel.device_popup = next;
+            popup_changed = true;
+        }
+        let layout_changed = topology
+            || previous_mixer_count != self.panel.mixer_rows.len()
+            || (popup_changed && self.panel.device_popup.is_none());
+        let panel_changed = visible && (topology || mixer_changed || popup_changed || match self.panel.active_tab {
             AudioTab::Playback => playback_changed,
             AudioTab::Capture => capture_changed,
         });
@@ -816,6 +948,49 @@ impl AppState {
         self.panel.hover_target = HitTarget::None;
     }
 
+    fn open_device_popup(&mut self, device_id: &str) -> UiActions {
+        let Some(details) = self.audio.device_details(self.panel.active_tab, device_id) else {
+            return UiActions::default();
+        };
+        self.cancel_hotkey_recording();
+        self.panel.device_popup = Some(details);
+        self.panel.hover_target = HitTarget::None;
+        UiActions {
+            resize: Some((self.compute_panel_layout(), false)),
+            focus_panel: true,
+            repaint_now: true,
+            ..Default::default()
+        }
+    }
+
+    fn close_device_popup(&mut self) -> UiActions {
+        self.cancel_hotkey_recording();
+        self.panel.device_popup = None;
+        self.panel.hover_target = HitTarget::None;
+        UiActions {
+            resize: Some((self.compute_panel_layout(), false)),
+            repaint_now: true,
+            ..Default::default()
+        }
+    }
+
+    fn handle_right_click(&mut self, x_dip: f32, y_dip: f32) -> UiActions {
+        if self.panel.show_settings {
+            return UiActions::default();
+        }
+        let hit = self.panel.hit_test(x_dip, y_dip);
+        if self.panel.device_popup.is_some() {
+            if hit == HitTarget::DevicePopupBackdrop {
+                return self.close_device_popup();
+            }
+            return UiActions::default();
+        }
+        if let HitTarget::DeviceRow(id) = hit {
+            return self.open_device_popup(&id);
+        }
+        UiActions::default()
+    }
+
     fn handle_click(&mut self, x_dip: f32, y_dip: f32) -> UiActions {
         let mut actions = UiActions::default();
         let hit = self.panel.hit_test(x_dip, y_dip);
@@ -840,7 +1015,7 @@ impl AppState {
             self.begin_page_transition();
             actions.repaint_now = true;
         }
-        if !matches!(hit, HitTarget::SettingHotkey(_)) {
+        if !matches!(hit, HitTarget::SettingHotkey(_) | HitTarget::DevicePopupHotkey(_)) {
             actions.repaint = self.cancel_hotkey_recording();
         }
         match hit {
@@ -898,6 +1073,22 @@ impl AppState {
             }
             HitTarget::DeviceRow(id) => {
                 self.audio.set_default_device(self.panel.active_tab, id, self.config.sync_communications);
+            }
+            HitTarget::DevicePopupBackdrop | HitTarget::DevicePopupClose => {
+                return self.close_device_popup();
+            }
+            HitTarget::DevicePopupHotkey(id) => {
+                self.record_hotkey(HotkeyTarget::Device(id));
+                actions.focus_panel = self.panel.recording_hotkey.is_some();
+                actions.repaint_now = true;
+            }
+            HitTarget::DevicePopupClearHotkey(id) => {
+                self.clear_device_hotkey(&id);
+                actions.repaint_now = true;
+            }
+            HitTarget::DevicePopupSwitch(id) => {
+                let tab = self.panel.device_popup.as_ref().map_or(self.panel.active_tab, |d| d.tab);
+                self.audio.set_default_device(tab, id, self.config.sync_communications);
             }
             HitTarget::MuteButton => {
                 self.audio.toggle_mute(self.panel.active_tab);
@@ -1047,7 +1238,7 @@ impl AppState {
             HitTarget::OpenProject => actions.open_location = Some(HSTRING::from(updater::PROJECT_URL)),
             HitTarget::OpenReleases => actions.open_location = Some(HSTRING::from(format!("{}/releases", updater::PROJECT_URL))),
             HitTarget::SettingHotkey(action) => {
-                self.record_hotkey(action);
+                self.record_hotkey(HotkeyTarget::Action(action));
                 actions.focus_panel = self.panel.recording_hotkey.is_some();
                 actions.repaint_now = true;
             }
@@ -1065,7 +1256,7 @@ impl AppState {
     }
 
     fn handle_recording_key(&mut self, vk: u32, pressed: bool, repeat: bool) -> Option<UiActions> {
-        let action = self.panel.recording_hotkey?;
+        let target = self.panel.recording_hotkey.clone()?;
         let modifier = is_modifier_vk(vk);
         if repeat || (!pressed && !modifier) || vk == VK_PACKET.0 as u32 || vk == VK_PROCESSKEY.0 as u32 {
             return Some(UiActions::default());
@@ -1082,14 +1273,14 @@ impl AppState {
         } else if mods == 0 && vk == VK_ESCAPE.0 as u32 {
             self.cancel_hotkey_recording();
         } else if mods == 0 && (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) {
-            self.save_recorded_hotkey(action, HotkeySpec::none());
+            self.save_recorded_hotkey(target, HotkeySpec::none());
         } else {
             let spec = HotkeySpec { modifiers: mods, vk };
             self.panel.hotkey_preview = Some(spec);
             if mods == 0 && !(0x70..=0x87).contains(&vk) {
                 self.panel.hotkey_error = Some("请加 Ctrl、Alt、Shift 或 Win 键");
             } else {
-                self.save_recorded_hotkey(action, spec);
+                self.save_recorded_hotkey(target, spec);
             }
         }
         Some(UiActions { repaint_now: true, ..Default::default() })
@@ -1097,6 +1288,13 @@ impl AppState {
 
     fn handle_key(&mut self, vk: u32) -> UiActions {
         let mut actions = UiActions::default();
+
+        if self.panel.device_popup.is_some() {
+            if vk == VK_ESCAPE.0 as u32 {
+                return self.close_device_popup();
+            }
+            return actions;
+        }
 
         if vk == VK_ESCAPE.0 as u32 {
             if self.panel.material_menu_open {
@@ -1579,11 +1777,23 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_HOTKEY => {
             let id = wparam.0 as i32;
             let actions = with_app(|app| {
-                let action = HotkeyAction::ALL.into_iter().find(|&action| action as i32 == id)?;
-                if app.panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action) {
-                    return None;
+                if let Some(action) = HotkeyAction::ALL.into_iter().find(|&action| action as i32 == id) {
+                    if app.panel.fullscreen_hotkeys_active && HotkeyAction::AUDIO_SHORTCUTS.contains(&action) {
+                        return None;
+                    }
+                    return Some(app.dispatch_hotkey(action));
                 }
-                Some(app.dispatch_hotkey(action))
+                if !app.panel.fullscreen_hotkeys_active {
+                    let dev_id = app
+                        .device_hotkey_ids
+                        .iter()
+                        .find(|(reg_id, _)| *reg_id == id)
+                        .map(|(_, dev_id)| dev_id.clone());
+                    if let Some(dev_id) = dev_id {
+                        return Some(app.dispatch_device_hotkey(&dev_id));
+                    }
+                }
+                None
             }).flatten();
             if let Some(a) = actions {
                 run_actions(hwnd, a);
@@ -1595,8 +1805,8 @@ unsafe extern "system" fn panel_wnd_proc(
                 if !app.panel.fullscreen_hotkeys_active {
                     return None;
                 }
-                let action = app.raw_hotkeys.action(lparam, &app.config)?;
-                Some(app.dispatch_hotkey(action))
+                let target = app.raw_hotkeys.event(lparam, &app.config)?;
+                Some(app.dispatch_hotkey_target(target))
             }).flatten();
             let result = DefWindowProcW(hwnd, msg, wparam, lparam);
             if let Some(actions) = actions {
@@ -1775,6 +1985,17 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (x_px, y_px) = lparam_xy(lparam);
+            let actions = with_app(|app| {
+                let scale = app.panel.scale();
+                app.handle_right_click(x_px / scale, y_px / scale)
+            });
+            if let Some(a) = actions {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             let actions = with_app(|app| {
                 let master_drag = app.panel.drag_volume.is_some();
@@ -1808,7 +2029,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let actions = with_app(|app| {
-                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || delta == 0 {
+                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.device_popup.is_some() || delta == 0 {
                     return UiActions::default();
                 }
                 if app.panel.show_settings {
@@ -1888,8 +2109,8 @@ unsafe extern "system" fn panel_wnd_proc(
             let _ = KillTimer(hwnd, MIXER_REFRESH_TIMER);
             let _ = KillTimer(hwnd, UPDATE_TIMER);
             let _ = KillTimer(hwnd, FULLSCREEN_HOTKEY_TIMER);
-            unregister_hotkeys(hwnd);
             with_app(|app| {
+                unregister_hotkeys(hwnd, &mut app.device_hotkey_ids);
                 app.finish_drags();
                 app.audio.stop_mic_monitor();
             });

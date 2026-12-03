@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
@@ -56,6 +56,14 @@ impl HotkeySpec {
     }
 
     pub fn format_keys(&self) -> String {
+        self.format_keys_with(" + ")
+    }
+
+    pub fn format_compact(&self) -> String {
+        self.format_keys_with("+")
+    }
+
+    fn format_keys_with(&self, sep: &str) -> String {
         let mut parts = Vec::with_capacity(5);
         if self.modifiers & 2 != 0 {
             parts.push("Ctrl".to_string());
@@ -72,7 +80,7 @@ impl HotkeySpec {
         if self.is_valid() {
             parts.push(vk_to_name(self.vk));
         }
-        parts.join(" + ")
+        parts.join(sep)
     }
 }
 
@@ -116,6 +124,12 @@ impl HotkeyAction {
     ];
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Action(HotkeyAction),
+    Device(String),
+}
+
 pub fn vk_to_name(vk: u32) -> String {
     match vk {
         0x30..=0x39 => ((vk as u8) as char).to_string(),
@@ -148,6 +162,11 @@ pub fn vk_to_name(vk: u32) -> String {
         0x21 => "PgUp".to_string(),
         0x22 => "PgDn".to_string(),
         0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".to_string(),
+        0x6B => "Num+".to_string(),
+        0x6D => "Num-".to_string(),
+        0x6E => "Num.".to_string(),
+        0x6F => "Num/".to_string(),
         _ => format!("VK_{:02X}", vk),
     }
 }
@@ -264,6 +283,9 @@ pub struct AppConfig {
     pub volume_down_hotkey: HotkeySpec,
     pub previous_track_hotkey: HotkeySpec,
     pub next_track_hotkey: HotkeySpec,
+    /// Per-device quick-switch global hotkeys (device endpoint ID -> HotkeySpec)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_hotkeys: BTreeMap<String, HotkeySpec>,
     /// Hidden device endpoint IDs
     pub hidden_devices: HashSet<String>,
 }
@@ -299,6 +321,7 @@ impl Default for AppConfig {
             volume_down_hotkey: HotkeySpec::none(),
             previous_track_hotkey: HotkeySpec::none(),
             next_track_hotkey: HotkeySpec::none(),
+            device_hotkeys: BTreeMap::new(),
             hidden_devices: HashSet::new(),
         }
     }
@@ -356,6 +379,41 @@ impl AppConfig {
             HotkeyAction::NextTrack => &mut self.next_track_hotkey,
         };
         *slot = spec;
+    }
+
+    pub fn device_hotkey(&self, id: &str) -> HotkeySpec {
+        self.device_hotkeys.get(id).copied().unwrap_or_else(HotkeySpec::none)
+    }
+
+    pub fn set_device_hotkey(&mut self, id: &str, spec: HotkeySpec) {
+        if spec.is_valid() {
+            self.device_hotkeys.insert(id.to_string(), spec);
+        } else {
+            self.device_hotkeys.remove(id);
+        }
+    }
+
+    pub fn set_hotkey_target(&mut self, target: &HotkeyTarget, spec: HotkeySpec) {
+        match target {
+            HotkeyTarget::Action(action) => self.set_hotkey(*action, spec),
+            HotkeyTarget::Device(id) => self.set_device_hotkey(id, spec),
+        }
+    }
+
+    pub fn has_hotkey_conflict(&self, target: &HotkeyTarget, spec: HotkeySpec) -> bool {
+        if !spec.is_valid() {
+            return false;
+        }
+        let conflicts_action = HotkeyAction::ALL.into_iter().any(|other| {
+            !matches!(target, HotkeyTarget::Action(cur) if *cur == other)
+                && self.hotkey(other) == spec
+        });
+        if conflicts_action {
+            return true;
+        }
+        self.device_hotkeys.iter().any(|(id, &existing)| {
+            !matches!(target, HotkeyTarget::Device(cur) if cur == id) && existing == spec
+        })
     }
 
     pub fn config_path() -> PathBuf {
@@ -492,5 +550,47 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         let _ = RegCloseKey(hkey);
         let _ = PWSTR::null();
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_hotkeys_conflict_detection_and_serialization() {
+        let mut cfg = AppConfig::default();
+        let spec_a = HotkeySpec { modifiers: 3, vk: 0x31 }; // Ctrl + Alt + 1
+        let spec_b = HotkeySpec { modifiers: 3, vk: 0x32 }; // Ctrl + Alt + 2
+        assert_eq!(spec_a.format_display(), "Ctrl + Alt + 1");
+        assert_eq!(spec_a.format_compact(), "Ctrl+Alt+1");
+
+        // Conflicts with default cycle hotkey (Ctrl + Alt + S)
+        assert!(cfg.has_hotkey_conflict(
+            &HotkeyTarget::Device("dev-1".to_string()),
+            cfg.cycle_hotkey
+        ));
+
+        cfg.set_device_hotkey("dev-1", spec_a);
+        assert_eq!(cfg.device_hotkey("dev-1"), spec_a);
+        // Same device re-recording same key is NOT a conflict
+        assert!(!cfg.has_hotkey_conflict(&HotkeyTarget::Device("dev-1".to_string()), spec_a));
+        // Another device or global action using spec_a IS a conflict
+        assert!(cfg.has_hotkey_conflict(&HotkeyTarget::Device("dev-2".to_string()), spec_a));
+        assert!(cfg.has_hotkey_conflict(&HotkeyTarget::Action(HotkeyAction::VolumeUp), spec_a));
+        assert!(!cfg.has_hotkey_conflict(&HotkeyTarget::Device("dev-2".to_string()), spec_b));
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.device_hotkey("dev-1"), spec_a);
+
+        // Clearing removes the key from the map
+        cfg.set_device_hotkey("dev-1", HotkeySpec::none());
+        assert!(!cfg.device_hotkey("dev-1").is_valid());
+        assert!(cfg.device_hotkeys.is_empty());
+
+        // Backward compatibility: JSON without device_hotkeys deserializes cleanly
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy deserialize");
+        assert!(legacy.device_hotkeys.is_empty());
     }
 }

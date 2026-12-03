@@ -1,4 +1,5 @@
-use crate::config::{AppConfig, HotkeyAction};
+use crate::config::{AppConfig, HotkeyAction, HotkeyTarget};
+use std::collections::HashSet;
 use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -13,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::RI_KEY_BREAK;
 #[derive(Default)]
 pub struct RawHotkeys {
     pressed: [bool; HotkeyAction::AUDIO_SHORTCUTS.len()],
+    pressed_devices: HashSet<String>,
 }
 
 pub fn register(hwnd: HWND, enable: bool) -> windows::core::Result<()> {
@@ -27,12 +29,12 @@ pub fn register(hwnd: HWND, enable: bool) -> windows::core::Result<()> {
 }
 
 impl RawHotkeys {
-    pub fn action(&mut self, input: LPARAM, config: &AppConfig) -> Option<HotkeyAction> {
+    pub fn event(&mut self, input: LPARAM, config: &AppConfig) -> Option<HotkeyTarget> {
         let key = read_key(input)?;
         self.match_key(config, u32::from(key.VKey), u32::from(key.Flags) & RI_KEY_BREAK == 0, modifiers())
     }
 
-    fn match_key(&mut self, config: &AppConfig, key: u32, down: bool, modifiers: u32) -> Option<HotkeyAction> {
+    fn match_key(&mut self, config: &AppConfig, key: u32, down: bool, modifiers: u32) -> Option<HotkeyTarget> {
         let mut result = None;
         for (action, pressed) in HotkeyAction::AUDIO_SHORTCUTS.into_iter().zip(&mut self.pressed) {
             let spec = config.hotkey(action);
@@ -41,7 +43,21 @@ impl RawHotkeys {
             }
             let repeat_event = std::mem::replace(pressed, down);
             if down && spec.modifiers == modifiers && (!repeat_event || action.repeat()) {
-                result = result.or(Some(action));
+                result = result.or(Some(HotkeyTarget::Action(action)));
+            }
+        }
+        for (device_id, &spec) in &config.device_hotkeys {
+            if !spec.is_valid() || spec.vk != key {
+                continue;
+            }
+            let was_pressed = if down {
+                !self.pressed_devices.insert(device_id.clone())
+            } else {
+                self.pressed_devices.remove(device_id);
+                false
+            };
+            if down && spec.modifiers == modifiers && !was_pressed {
+                result = result.or_else(|| Some(HotkeyTarget::Device(device_id.clone())));
             }
         }
         result
@@ -85,23 +101,31 @@ mod tests {
         config.cycle_capture_hotkey = HotkeySpec { modifiers: 3, vk: 0x4d };
         config.previous_track_hotkey = HotkeySpec { modifiers: 6, vk: 0x25 };
         config.next_track_hotkey = HotkeySpec { modifiers: 6, vk: 0x27 };
+        config.set_device_hotkey("dev-1", HotkeySpec { modifiers: 3, vk: 0x31 });
         let mut keys = RawHotkeys::default();
         assert_eq!(keys.match_key(&config, 0x41, true, 3), None);
-        assert_eq!(keys.match_key(&config, 0x53, true, 3), Some(HotkeyAction::Cycle));
+        assert_eq!(keys.match_key(&config, 0x53, true, 3), Some(HotkeyTarget::Action(HotkeyAction::Cycle)));
         assert_eq!(keys.match_key(&config, 0x53, true, 3), None);
         assert_eq!(keys.match_key(&config, 0x53, false, 0), None);
-        assert_eq!(keys.match_key(&config, 0x53, true, 3), Some(HotkeyAction::Cycle));
+        assert_eq!(keys.match_key(&config, 0x53, true, 3), Some(HotkeyTarget::Action(HotkeyAction::Cycle)));
         assert_eq!(keys.match_key(&config, 0x26, true, 2), None);
-        assert_eq!(keys.match_key(&config, 0x26, true, 6), Some(HotkeyAction::VolumeUp));
-        assert_eq!(keys.match_key(&config, 0x28, true, 6), Some(HotkeyAction::VolumeDown));
+        assert_eq!(keys.match_key(&config, 0x26, true, 6), Some(HotkeyTarget::Action(HotkeyAction::VolumeUp)));
+        assert_eq!(keys.match_key(&config, 0x28, true, 6), Some(HotkeyTarget::Action(HotkeyAction::VolumeDown)));
         for (key, modifiers, action) in [
             (0x4d, 3, HotkeyAction::CycleCapture),
             (0x25, 6, HotkeyAction::PreviousTrack),
             (0x27, 6, HotkeyAction::NextTrack),
         ] {
-            assert_eq!(keys.match_key(&config, key, true, modifiers), Some(action));
+            assert_eq!(keys.match_key(&config, key, true, modifiers), Some(HotkeyTarget::Action(action)));
             assert_eq!(keys.match_key(&config, key, true, modifiers), None);
         }
-        assert_eq!(keys.match_key(&config, 0x26, true, 6), Some(HotkeyAction::VolumeUp));
+        assert_eq!(keys.match_key(&config, 0x26, true, 6), Some(HotkeyTarget::Action(HotkeyAction::VolumeUp)));
+        // Per-device quick-switch hotkey triggers once per press and respects modifiers
+        assert_eq!(keys.match_key(&config, 0x31, true, 2), None);
+        assert_eq!(keys.match_key(&config, 0x31, false, 0), None);
+        assert_eq!(keys.match_key(&config, 0x31, true, 3), Some(HotkeyTarget::Device("dev-1".to_string())));
+        assert_eq!(keys.match_key(&config, 0x31, true, 3), None);
+        assert_eq!(keys.match_key(&config, 0x31, false, 0), None);
+        assert_eq!(keys.match_key(&config, 0x31, true, 3), Some(HotkeyTarget::Device("dev-1".to_string())));
     }
 }

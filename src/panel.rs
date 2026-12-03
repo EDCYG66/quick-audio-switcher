@@ -1,13 +1,17 @@
-use crate::audio::{AudioDevice, AudioTab, DeviceKind, VolumeState};
-use crate::config::{is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, PanelSize, PopupKind, ThemeMode};
+use crate::audio::{AudioDevice, AudioTab, DeviceDetails, DeviceKind, VolumeState};
+use crate::config::{
+    is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, HotkeyTarget,
+    PanelSize, PopupKind, ThemeMode,
+};
 use crate::display;
 use crate::mixer::{MixerRow, ICON_PX};
 use crate::theme::{
-    create_window_target, lerp_color, supports_window_materials, transparency_enabled, ui_font_family,
-    wallpaper_surface, ThemeColors, WindowAppearance,
+    create_window_target, lerp_color, rgba, supports_window_materials, transparency_enabled,
+    ui_font_family, wallpaper_surface, ThemeColors, WindowAppearance,
 };
 use crate::wallpaper::WallpaperTint;
 use crate::updater::{self, Status as UpdateStatus};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -68,6 +72,8 @@ const FONT_SETTINGS_H: f32 = 44.0;
 const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
 const PAGE_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 const PAGE_SLIDE_DIP: f32 = 8.0;
+const DEVICE_POPUP_CARD_H: f32 = 326.0;
+const DEVICE_POPUP_MIN_PANEL_H: f32 = 350.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
@@ -79,6 +85,11 @@ pub enum HitTarget {
     BtnSettings,
     DeviceRow(String),
     DeviceHideToggle(String),
+    DevicePopupBackdrop,
+    DevicePopupClose,
+    DevicePopupHotkey(String),
+    DevicePopupClearHotkey(String),
+    DevicePopupSwitch(String),
     MuteButton,
     VolumeSlider,
     ToggleMixer,
@@ -303,11 +314,13 @@ pub struct PanelView {
     pub update_status: UpdateStatus,
     pub supports_tray_pin: bool,
     pub material_menu_open: bool,
-    pub recording_hotkey: Option<HotkeyAction>,
+    pub device_popup: Option<DeviceDetails>,
+    pub recording_hotkey: Option<HotkeyTarget>,
     pub hotkey_error: Option<&'static str>,
     pub fullscreen_hotkeys_active: bool,
     pub hotkey_registration_failed: bool,
     pub unregistered_hotkeys: Vec<HotkeyAction>,
+    pub unregistered_device_hotkeys: HashSet<String>,
     pub hotkey_preview: Option<HotkeySpec>,
     pub scroll_offset: usize,
     pub selected_index: Option<usize>,
@@ -445,11 +458,13 @@ impl PanelView {
                 update_status: UpdateStatus::Idle,
                 supports_tray_pin: false,
                 material_menu_open: false,
+                device_popup: None,
                 recording_hotkey: None,
                 hotkey_error: None,
                 fullscreen_hotkeys_active: false,
                 hotkey_registration_failed: false,
                 unregistered_hotkeys: Vec::new(),
+                unregistered_device_hotkeys: HashSet::new(),
                 hotkey_preview: None,
                 scroll_offset: 0,
                 selected_index: None,
@@ -784,7 +799,12 @@ impl PanelView {
         if self.show_settings {
             return self.settings_height();
         }
-        self.device_height_dip(device_count.clamp(1, self.visible_device_rows)) + self.mixer_height_dip()
+        let base = self.device_height_dip(device_count.clamp(1, self.visible_device_rows)) + self.mixer_height_dip();
+        if self.device_popup.is_some() {
+            base.max(DEVICE_POPUP_MIN_PANEL_H)
+        } else {
+            base
+        }
     }
 
     pub fn compute_layout(&mut self, device_count: usize) -> WindowLayout {
@@ -796,6 +816,9 @@ impl PanelView {
         let height = self.panel_size.map(|size| (size.height as f32).max(MIN_PANEL_HEIGHT_DIP).min(available_height));
         self.fit_rows(device_count, height.unwrap_or(available_height - 24.0));
         self.current_height_dip = height.unwrap_or_else(|| self.compute_height_dip(device_count).min(available_height));
+        if self.device_popup.is_some() {
+            self.current_height_dip = self.current_height_dip.max(DEVICE_POPUP_MIN_PANEL_H.min(available_height));
+        }
         self.settings_scroll = self.settings_scroll.min((self.settings_height() - self.current_height_dip).max(0.0));
         if self.page_transition.is_none() {
             self.displayed_height_dip = self.current_height_dip;
@@ -1081,6 +1104,9 @@ impl PanelView {
                 1.0,
                 None,
             );
+            if self.device_popup.is_some() {
+                self.draw_device_popup(&rt, cfg, &brushes);
+            }
 
             if rt.EndDraw(None, None).is_err() {
                 self.discard_render_target();
@@ -1181,7 +1207,7 @@ impl PanelView {
         } else {
             self.draw_device_list(
                 rt, visible, cfg, &b.surface, &b.hover, &b.active, &b.border,
-                &b.text, &b.sub, &b.muted, &b.accent,
+                &b.text, &b.sub, &b.muted, &b.accent, &b.danger,
             );
             if self.active_tab == AudioTab::Capture {
                 self.draw_mic_meter_bar(
@@ -1409,6 +1435,7 @@ impl PanelView {
         b_sub: &ID2D1SolidColorBrush,
         b_muted: &ID2D1SolidColorBrush,
         b_accent: &ID2D1SolidColorBrush,
+        b_danger: &ID2D1SolidColorBrush,
     ) {
         unsafe {
             let mut y = HEADER_H;
@@ -1545,11 +1572,36 @@ impl PanelView {
                 };
                 draw_device_icon(rt, dev.kind, row_rect.left + 26.0, y + ROW_H * 0.5, icon_brush);
 
-                let text_right = if self.manage_hidden {
+                let dev_hotkey = cfg.device_hotkey(&dev.id);
+                let mut badge_rect: Option<(D2D_RECT_F, String, bool)> = None;
+                let mut text_right = if self.manage_hidden {
                     row_rect.right - 44.0
-                } else {
+                } else if dev.is_default {
                     row_rect.right - 34.0
+                } else {
+                    row_rect.right - 14.0
                 };
+                if !self.manage_hidden && dev_hotkey.is_valid() {
+                    let compact = dev_hotkey.format_compact();
+                    let measured = measure_text_width(&self.dwrite, &self.font_sub, &compact);
+                    let badge_w = (measured + 12.0).clamp(30.0, 96.0);
+                    let badge_right = if dev.is_default {
+                        row_rect.right - 30.0
+                    } else {
+                        row_rect.right - 10.0
+                    };
+                    let badge_left = badge_right - badge_w;
+                    let badge_top = y + (ROW_H - 20.0) * 0.5;
+                    let rect = D2D_RECT_F {
+                        left: badge_left,
+                        top: badge_top,
+                        right: badge_right,
+                        bottom: badge_top + 20.0,
+                    };
+                    let unregistered = self.unregistered_device_hotkeys.contains(&dev.id);
+                    text_right = badge_left - 8.0;
+                    badge_rect = Some((rect, compact, unregistered));
+                }
                 let title_brush = if is_hidden { b_muted } else { b_text };
                 let sub_brush = if is_hidden { b_muted } else { b_sub };
 
@@ -1649,8 +1701,31 @@ impl PanelView {
                         is_hidden,
                         if is_hidden { b_muted } else { b_accent },
                     );
-                } else if dev.is_default {
-                    draw_checkmark(rt, row_rect.right - 18.0, y + ROW_H * 0.5, b_accent);
+                } else {
+                    if let Some((rect, compact, unregistered)) = badge_rect {
+                        let pill = D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        };
+                        rt.FillRoundedRectangle(&pill, b_surface);
+                        rt.DrawRoundedRectangle(
+                            &pill,
+                            if unregistered { b_danger } else { b_border },
+                            1.0,
+                            None,
+                        );
+                        draw_text(
+                            rt,
+                            &compact,
+                            &self.font_sub_center,
+                            rect,
+                            if unregistered { b_danger } else { b_sub },
+                        );
+                    }
+                    if dev.is_default {
+                        draw_checkmark(rt, row_rect.right - 18.0, y + ROW_H * 0.5, b_accent);
+                    }
                 }
 
                 y += ROW_H + ROW_GAP;
@@ -2059,7 +2134,7 @@ impl PanelView {
                 };
                 self.draw_hotkey_row(
                     rt, y, &label, &cfg.hotkey(action),
-                    self.recording_hotkey == Some(action), HitTarget::SettingHotkey(action),
+                    self.recording_hotkey == Some(HotkeyTarget::Action(action)), HitTarget::SettingHotkey(action),
                     b_surface, b_hover, b_border, b_text, b_accent,
                 );
                 y += HOTKEY_ROW_H;
@@ -2382,7 +2457,7 @@ impl PanelView {
             } else if self.settings_page == SettingsPage::Hotkeys && self.hotkey_registration_failed {
                 ("兼容模式启动失败，当前使用系统快捷键", b_danger)
             } else if self.settings_page == SettingsPage::Hotkeys {
-                ("点击右侧按钮录制组合键", b_sub)
+                ("点击录制 · 右键设备可设专属快捷键", b_sub)
             } else {
                 ("中键点击托盘可一键轮换", b_sub)
             };
@@ -2800,6 +2875,494 @@ impl PanelView {
                 btn,
                 if recording { b_accent } else { b_text },
             );
+        }
+    }
+
+    fn draw_device_popup(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        cfg: &AppConfig,
+        b: &PanelBrushes,
+    ) {
+        let Some(details) = self.device_popup.clone() else {
+            return;
+        };
+        let panel_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: self.width_dip,
+            bottom: self.displayed_height_dip,
+        };
+        self.hitboxes.push(HitBox {
+            rect: panel_rect,
+            target: HitTarget::DevicePopupBackdrop,
+        });
+
+        let card_h = DEVICE_POPUP_CARD_H.min((self.displayed_height_dip - 16.0).max(260.0));
+        let card_top = ((self.displayed_height_dip - card_h) * 0.5).max(8.0);
+        let card = D2D_RECT_F {
+            left: 12.0,
+            top: card_top,
+            right: self.width_dip - 12.0,
+            bottom: card_top + card_h,
+        };
+        // Absorb clicks on dead space inside the card so they don't dismiss via backdrop.
+        self.hitboxes.push(HitBox {
+            rect: card,
+            target: HitTarget::None,
+        });
+
+        unsafe {
+            let scrim_alpha = if self.theme.is_dark { 0.44 } else { 0.24 };
+            if let Ok(scrim) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, scrim_alpha), None) {
+                rt.FillRectangle(&panel_rect, &scrim);
+            }
+
+            // Subtle Fluent elevation shadow around the modal card
+            for (expand, alpha) in [(3.0f32, 0.08f32), (1.5f32, 0.12f32)] {
+                if let Ok(shadow) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, alpha), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: card.left - expand,
+                                top: card.top - expand + 1.5,
+                                right: card.right + expand,
+                                bottom: card.bottom + expand + 2.0,
+                            },
+                            radiusX: 10.0 + expand * 0.6,
+                            radiusY: 10.0 + expand * 0.6,
+                        },
+                        &shadow,
+                    );
+                }
+            }
+
+            let card_rounded = D2D1_ROUNDED_RECT {
+                rect: card,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            if let Ok(card_bg) = rt.CreateSolidColorBrush(&self.theme.popup_surface, None) {
+                rt.FillRoundedRectangle(&card_rounded, &card_bg);
+            } else {
+                rt.FillRoundedRectangle(&card_rounded, &b.surface);
+            }
+            rt.DrawRoundedRectangle(&card_rounded, &b.border, 1.0, None);
+
+            // 1. Header: icon badge + primary title + subtitle + close X
+            let pad = 14.0;
+            let header_h = 54.0;
+            let icon_box = D2D_RECT_F {
+                left: card.left + pad,
+                top: card.top + 9.0,
+                right: card.left + pad + 36.0,
+                bottom: card.top + 45.0,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: icon_box,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                if details.is_default { &b.active } else { &b.surface },
+            );
+            draw_device_icon(
+                rt,
+                details.kind,
+                (icon_box.left + icon_box.right) * 0.5,
+                (icon_box.top + icon_box.bottom) * 0.5,
+                if details.is_default { &b.accent } else { &b.text },
+            );
+
+            let close_rect = D2D_RECT_F {
+                left: card.right - pad - 26.0,
+                top: card.top + 13.0,
+                right: card.right - pad,
+                bottom: card.top + 39.0,
+            };
+            self.hitboxes.push(HitBox {
+                rect: close_rect,
+                target: HitTarget::DevicePopupClose,
+            });
+            if self.hover_target == HitTarget::DevicePopupClose {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: close_rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &b.hover,
+                );
+            }
+            let cx = (close_rect.left + close_rect.right) * 0.5;
+            let cy = (close_rect.top + close_rect.bottom) * 0.5;
+            rt.DrawLine(
+                D2D_POINT_2F { x: cx - 4.2, y: cy - 4.2 },
+                D2D_POINT_2F { x: cx + 4.2, y: cy + 4.2 },
+                &b.sub,
+                1.4,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: cx + 4.2, y: cy - 4.2 },
+                D2D_POINT_2F { x: cx - 4.2, y: cy + 4.2 },
+                &b.sub,
+                1.4,
+                None,
+            );
+
+            let tab_label = match details.tab {
+                AudioTab::Playback => "播放设备",
+                AudioTab::Capture => "麦克风",
+            };
+            let title_text = if !details.subtitle.is_empty() {
+                details.subtitle.as_str()
+            } else {
+                details.name.as_str()
+            };
+            let subtitle_text = if !details.subtitle.is_empty() {
+                format!("{} · {}", details.name, tab_label)
+            } else {
+                tab_label.to_string()
+            };
+            draw_text(
+                rt,
+                title_text,
+                &self.font_title_bold,
+                D2D_RECT_F {
+                    left: icon_box.right + 10.0,
+                    top: card.top + 8.0,
+                    right: close_rect.left - 6.0,
+                    bottom: card.top + 28.0,
+                },
+                &b.text,
+            );
+            draw_text(
+                rt,
+                &subtitle_text,
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: icon_box.right + 10.0,
+                    top: card.top + 28.0,
+                    right: close_rect.left - 6.0,
+                    bottom: card.top + 46.0,
+                },
+                &b.sub,
+            );
+
+            let mut y = card.top + header_h;
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y },
+                D2D_POINT_2F { x: card.right - pad, y },
+                &b.divider,
+                1.0,
+                None,
+            );
+            y += 8.0;
+
+            // 2. Device info key-value rows
+            let mut status_parts = Vec::new();
+            if details.is_default {
+                status_parts.push("默认设备");
+            }
+            if details.is_default_comm {
+                status_parts.push("默认通信");
+            }
+            if status_parts.is_empty() {
+                status_parts.push("就绪");
+            }
+            if cfg.is_hidden(&details.id) {
+                status_parts.push("已隐藏");
+            }
+            let status_text = status_parts.join(" · ");
+            let type_text = format!("{} · {}", details.kind.label(), tab_label);
+            let vol_text = match details.volume_percent {
+                Some(v) if details.muted => format!("{v}%（已静音）"),
+                Some(v) => format!("{v}%"),
+                None => "—".to_string(),
+            };
+            let fmt_text = details.format_summary.as_deref().unwrap_or("—");
+
+            let info_rows = [
+                ("完整名称", details.friendly_name.as_str()),
+                ("设备类型", type_text.as_str()),
+                ("当前状态", status_text.as_str()),
+                ("当前音量", vol_text.as_str()),
+                ("音频格式", fmt_text),
+            ];
+            let label_w = 62.0;
+            let info_row_h = 22.0;
+            for (label, value) in info_rows {
+                draw_text(
+                    rt,
+                    label,
+                    &self.font_sub,
+                    D2D_RECT_F {
+                        left: card.left + pad,
+                        top: y,
+                        right: card.left + pad + label_w,
+                        bottom: y + info_row_h,
+                    },
+                    &b.sub,
+                );
+                draw_text(
+                    rt,
+                    value,
+                    &self.font_sub,
+                    D2D_RECT_F {
+                        left: card.left + pad + label_w + 6.0,
+                        top: y,
+                        right: card.right - pad,
+                        bottom: y + info_row_h,
+                    },
+                    &b.text,
+                );
+                y += info_row_h;
+            }
+
+            y += 7.0;
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y },
+                D2D_POINT_2F { x: card.right - pad, y },
+                &b.divider,
+                1.0,
+                None,
+            );
+            y += 8.0;
+
+            // 3. Per-device quick-switch hotkey section
+            let hotkey = cfg.device_hotkey(&details.id);
+            let recording = self.recording_hotkey.as_ref() == Some(&HotkeyTarget::Device(details.id.clone()));
+            let unregistered = self.unregistered_device_hotkeys.contains(&details.id);
+
+            draw_text(
+                rt,
+                "快速切换快捷键",
+                &self.font_title,
+                D2D_RECT_F {
+                    left: card.left + pad,
+                    top: y,
+                    right: card.right - pad - 68.0,
+                    bottom: y + 20.0,
+                },
+                &b.text,
+            );
+            if recording || unregistered {
+                let (tag, tag_brush) = if recording {
+                    ("录制中…", &b.accent)
+                } else {
+                    ("注册失败", &b.danger)
+                };
+                draw_text(
+                    rt,
+                    tag,
+                    &self.font_pct,
+                    D2D_RECT_F {
+                        left: card.right - pad - 74.0,
+                        top: y,
+                        right: card.right - pad,
+                        bottom: y + 20.0,
+                    },
+                    tag_brush,
+                );
+            }
+            y += 24.0;
+
+            let clear_w = 50.0;
+            let gap = 6.0;
+            let key_btn = D2D_RECT_F {
+                left: card.left + pad,
+                top: y,
+                right: card.right - pad - clear_w - gap,
+                bottom: y + 30.0,
+            };
+            let key_target = HitTarget::DevicePopupHotkey(details.id.clone());
+            let key_hovered = self.hover_target == key_target;
+            self.hitboxes.push(HitBox {
+                rect: key_btn,
+                target: key_target,
+            });
+            let key_rounded = D2D1_ROUNDED_RECT {
+                rect: key_btn,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            rt.FillRoundedRectangle(
+                &key_rounded,
+                if key_hovered { &b.hover } else { &b.surface },
+            );
+            rt.DrawRoundedRectangle(
+                &key_rounded,
+                if recording {
+                    &b.accent
+                } else if unregistered {
+                    &b.danger
+                } else {
+                    &b.border
+                },
+                if recording { 1.5 } else { 1.0 },
+                None,
+            );
+            let key_display = if recording {
+                match self.hotkey_preview {
+                    Some(spec) if spec.is_valid() => spec.format_keys(),
+                    Some(spec) => format!("{} + …", spec.format_keys()),
+                    None => "按下组合键…".to_string(),
+                }
+            } else {
+                hotkey.format_display()
+            };
+            draw_text(
+                rt,
+                &key_display,
+                &self.font_sub_center,
+                key_btn,
+                if recording {
+                    &b.accent
+                } else if hotkey.is_valid() {
+                    &b.text
+                } else {
+                    &b.sub
+                },
+            );
+
+            let clear_btn = D2D_RECT_F {
+                left: key_btn.right + gap,
+                top: y,
+                right: card.right - pad,
+                bottom: y + 30.0,
+            };
+            let clear_rounded = D2D1_ROUNDED_RECT {
+                rect: clear_btn,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            if hotkey.is_valid() {
+                let clear_target = HitTarget::DevicePopupClearHotkey(details.id.clone());
+                let clear_hovered = self.hover_target == clear_target;
+                self.hitboxes.push(HitBox {
+                    rect: clear_btn,
+                    target: clear_target,
+                });
+                rt.FillRoundedRectangle(
+                    &clear_rounded,
+                    if clear_hovered { &b.hover } else { &b.surface },
+                );
+                rt.DrawRoundedRectangle(&clear_rounded, &b.border, 1.0, None);
+                draw_text(
+                    rt,
+                    "清除",
+                    &self.font_sub_center,
+                    clear_btn,
+                    if clear_hovered { &b.danger } else { &b.text },
+                );
+            } else {
+                rt.FillRoundedRectangle(&clear_rounded, &b.surface);
+                rt.DrawRoundedRectangle(&clear_rounded, &b.divider, 1.0, None);
+                draw_text(rt, "清除", &self.font_sub_center, clear_btn, &b.muted);
+            }
+            y += 33.0;
+
+            let (hint_text, hint_brush) = if let Some(err) = self.hotkey_error {
+                (err, &b.danger)
+            } else if recording {
+                ("组合键或 F1–F24 · 退格清除 · Esc 取消", &b.accent)
+            } else {
+                ("点击上方按钮录制 · 按下后将直接切换至此设备", &b.sub)
+            };
+            draw_text(
+                rt,
+                hint_text,
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: card.left + pad,
+                    top: y,
+                    right: card.right - pad,
+                    bottom: y + 18.0,
+                },
+                hint_brush,
+            );
+            y += 23.0;
+
+            // 4. Footer action buttons
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y },
+                D2D_POINT_2F { x: card.right - pad, y },
+                &b.divider,
+                1.0,
+                None,
+            );
+            let btn_top = y + 9.0;
+            let btn_bottom = (btn_top + 28.0).min(card.bottom - 9.0);
+            let btn_w = (card.right - card.left - pad * 2.0 - 8.0) * 0.5;
+            let left_btn = D2D_RECT_F {
+                left: card.left + pad,
+                top: btn_top,
+                right: card.left + pad + btn_w,
+                bottom: btn_bottom,
+            };
+            let right_btn = D2D_RECT_F {
+                left: left_btn.right + 8.0,
+                top: btn_top,
+                right: card.right - pad,
+                bottom: btn_bottom,
+            };
+
+            let left_rounded = D2D1_ROUNDED_RECT {
+                rect: left_btn,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            if details.is_default {
+                rt.FillRoundedRectangle(&left_rounded, &b.active);
+                rt.DrawRoundedRectangle(&left_rounded, &b.border, 1.0, None);
+                draw_text(rt, "当前默认设备", &self.font_sub_center, left_btn, &b.selection_text);
+            } else {
+                let switch_target = HitTarget::DevicePopupSwitch(details.id.clone());
+                let switch_hovered = self.hover_target == switch_target;
+                self.hitboxes.push(HitBox {
+                    rect: left_btn,
+                    target: switch_target,
+                });
+                rt.FillRoundedRectangle(
+                    &left_rounded,
+                    if switch_hovered { &b.hover } else { &b.surface },
+                );
+                rt.DrawRoundedRectangle(&left_rounded, &b.border, 1.0, None);
+                draw_text(rt, "设为默认设备", &self.font_sub_center, left_btn, &b.text);
+            }
+
+            let right_rounded = D2D1_ROUNDED_RECT {
+                rect: right_btn,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            let done_hovered = self.hover_target == HitTarget::DevicePopupClose;
+            self.hitboxes.push(HitBox {
+                rect: right_btn,
+                target: HitTarget::DevicePopupClose,
+            });
+            rt.FillRoundedRectangle(
+                &right_rounded,
+                if done_hovered { &b.hover } else { &b.surface },
+            );
+            rt.DrawRoundedRectangle(&right_rounded, &b.border, 1.0, None);
+            draw_text(rt, "完成", &self.font_sub_center, right_btn, &b.text);
+        }
+    }
+}
+
+fn measure_text_width(dwrite: &IDWriteFactory, font: &IDWriteTextFormat, label: &str) -> f32 {
+    let text: Vec<u16> = label.encode_utf16().collect();
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        let measured = dwrite
+            .CreateTextLayout(&text, font, 1024.0, 24.0)
+            .and_then(|layout| layout.GetMetrics(&mut metrics));
+        if measured.is_ok() {
+            metrics.widthIncludingTrailingWhitespace.ceil()
+        } else {
+            (font.GetFontSize() * text.len() as f32 * 0.6).ceil()
         }
     }
 }

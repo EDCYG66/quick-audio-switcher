@@ -97,6 +97,33 @@ pub enum DeviceKind {
     Microphone,
 }
 
+impl DeviceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Speaker => "扬声器",
+            Self::Headphones => "耳机",
+            Self::Headset => "耳麦",
+            Self::Monitor => "显示器音频",
+            Self::Microphone => "麦克风",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceDetails {
+    pub id: String,
+    pub tab: AudioTab,
+    pub name: String,
+    pub subtitle: String,
+    pub friendly_name: String,
+    pub kind: DeviceKind,
+    pub is_default: bool,
+    pub is_default_comm: bool,
+    pub volume_percent: Option<u32>,
+    pub muted: bool,
+    pub format_summary: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioTab {
     Playback,
@@ -775,12 +802,80 @@ impl AudioManager {
     }
 
     pub fn set_default_device(&self, tab: AudioTab, id: String, sync_communications: bool) {
+        self.set_default_device_with_notice(tab, id, sync_communications, false);
+    }
+
+    pub fn set_default_device_with_notice(
+        &self,
+        tab: AudioTab,
+        id: String,
+        sync_communications: bool,
+        show_notice: bool,
+    ) {
         let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
             tab,
             target: SwitchTarget::Device(id),
             sync_communications,
-            show_notice: false,
+            show_notice,
         }));
+    }
+
+    pub fn tab_for_device(&self, id: &str) -> Option<AudioTab> {
+        if self.playback_devices.iter().any(|d| d.id == id) {
+            Some(AudioTab::Playback)
+        } else if self.capture_devices.iter().any(|d| d.id == id) {
+            Some(AudioTab::Capture)
+        } else {
+            None
+        }
+    }
+
+    pub fn device_details(&self, tab: AudioTab, id: &str) -> Option<DeviceDetails> {
+        let dev = self.devices_for(tab).iter().find(|d| d.id == id)?;
+        let fallback_friendly = if dev.subtitle.is_empty() {
+            dev.name.clone()
+        } else {
+            format!("{} ({})", dev.name, dev.subtitle)
+        };
+        let mut friendly_name = fallback_friendly;
+        let mut volume_percent = None;
+        let mut muted = false;
+        let mut format_summary = None;
+
+        unsafe {
+            if let Ok(endpoint) = self.enumerator.GetDevice(&windows::core::HSTRING::from(id)) {
+                if let Ok(store) = endpoint.OpenPropertyStore(STGM_READ) {
+                    if let Some(s) = read_prop_string(&store, &PKEY_DEVICE_FRIENDLY_NAME) {
+                        if !s.trim().is_empty() {
+                            friendly_name = s;
+                        }
+                    }
+                }
+                if let Ok(vol) = endpoint.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    if let Ok(level) = vol.GetMasterVolumeLevelScalar() {
+                        volume_percent = Some((level.clamp(0.0, 1.0) * 100.0).round() as u32);
+                    }
+                    if let Ok(m) = vol.GetMute() {
+                        muted = m.as_bool();
+                    }
+                }
+                format_summary = read_device_format_summary(&endpoint);
+            }
+        }
+
+        Some(DeviceDetails {
+            id: dev.id.clone(),
+            tab,
+            name: dev.name.clone(),
+            subtitle: dev.subtitle.clone(),
+            friendly_name,
+            kind: dev.kind,
+            is_default: dev.is_default,
+            is_default_comm: dev.is_default_comm,
+            volume_percent,
+            muted,
+            format_summary,
+        })
     }
 
     pub fn cycle_next_device(
@@ -862,6 +957,47 @@ fn read_prop_u32(
             return Some(raw.Anonymous.Anonymous.Anonymous.lVal as u32);
         }
         None
+    }
+}
+
+fn read_device_format_summary(dev: &IMMDevice) -> Option<String> {
+    unsafe {
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let mix_ptr = client.GetMixFormat().ok()?;
+        if mix_ptr.is_null() {
+            return None;
+        }
+        let fmt = std::ptr::read_unaligned(mix_ptr);
+        let channels = fmt.nChannels;
+        let sample_rate = fmt.nSamplesPerSec;
+        let mut bits = fmt.wBitsPerSample;
+        if fmt.wFormatTag == WAVE_FMT_EXTENSIBLE && fmt.cbSize >= 22 {
+            let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+            let valid = ext.Samples.wValidBitsPerSample;
+            if valid > 0 {
+                bits = valid;
+            }
+        }
+        CoTaskMemFree(Some(mix_ptr as *const c_void));
+
+        if channels == 0 || sample_rate == 0 {
+            return None;
+        }
+        let ch_label = match channels {
+            1 => "单声道".to_string(),
+            2 => "立体声".to_string(),
+            n => format!("{n} 声道"),
+        };
+        let rate_label = if sample_rate % 1000 == 0 {
+            format!("{} kHz", sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", sample_rate as f32 / 1000.0)
+        };
+        if bits > 0 {
+            Some(format!("{ch_label} · {bits} bit · {rate_label}"))
+        } else {
+            Some(format!("{ch_label} · {rate_label}"))
+        }
     }
 }
 
