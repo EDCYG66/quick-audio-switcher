@@ -1,4 +1,4 @@
-use crate::config::{BackgroundMaterial, ThemeMode};
+use crate::config::{AccentColorMode, AppConfig, BackgroundMaterial, ThemeMode};
 use windows::core::{w, IInspectable, PCWSTR};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
@@ -76,9 +76,30 @@ impl Drop for ThemeWatcher {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeSpec {
+    pub mode: ThemeMode,
+    pub accent_mode: AccentColorMode,
+    pub custom_accent_rgb: u32,
+    pub tint_surface: bool,
+}
+
+impl ThemeSpec {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            mode: cfg.theme_mode,
+            accent_mode: cfg.accent_color_mode,
+            custom_accent_rgb: cfg.custom_accent_rgb,
+            tint_surface: cfg.tint_window_with_accent,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeColors {
     pub is_dark: bool,
+    pub tint_surface: bool,
+    pub accent_rgb: u32,
     pub bg: D2D1_COLOR_F,
     backdrop_tint: f32,
     pub surface: D2D1_COLOR_F,
@@ -199,22 +220,121 @@ fn read_accent_rgb(is_dark: bool) -> (u8, u8, u8) {
     }
 }
 
+pub fn rgb_parts(rgb: u32) -> (u8, u8, u8) {
+    (((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8)
+}
+
+pub fn rgb_to_hsl(rgb: u32) -> (f32, f32, f32) {
+    let (r, g, b) = rgb_parts(rgb);
+    let r = r as f32 / 255.0;
+    let g = g as f32 / 255.0;
+    let b = b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if (max - r).abs() < 1e-5 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-5 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let r = ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn color_to_colorref(c: D2D1_COLOR_F) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b << 16) | (g << 8) | r
+}
+
 impl ThemeColors {
     pub fn clear_color(&self, has_backdrop: bool) -> D2D1_COLOR_F {
         if has_backdrop { with_opacity(self.bg, self.backdrop_tint) } else { self.bg }
     }
 
     pub fn for_mode(mode: ThemeMode) -> Self {
-        let is_dark = match mode {
+        Self::resolve(ThemeSpec {
+            mode,
+            accent_mode: AccentColorMode::System,
+            custom_accent_rgb: 0x0078D4,
+            tint_surface: true,
+        })
+    }
+
+    pub fn resolve(spec: ThemeSpec) -> Self {
+        let is_dark = match spec.mode {
             ThemeMode::System => is_apps_dark_mode(),
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
         };
-        let (ar, ag, ab) = read_accent_rgb(is_dark);
+        let (ar, ag, ab) = match spec.accent_mode {
+            AccentColorMode::System => read_accent_rgb(is_dark),
+            AccentColorMode::Custom => {
+                let (r, g, b) = rgb_parts(spec.custom_accent_rgb);
+                if is_dark {
+                    let raw = rgba(r, g, b, 1.0);
+                    // Keep dark-mode accents visible when a very dark custom color is chosen.
+                    if relative_luminance(raw) < 0.08 {
+                        let lifted = lerp_color(raw, rgba(255, 255, 255, 1.0), 0.34);
+                        (
+                            (lifted.r * 255.0).round() as u8,
+                            (lifted.g * 255.0).round() as u8,
+                            (lifted.b * 255.0).round() as u8,
+                        )
+                    } else {
+                        (r, g, b)
+                    }
+                } else {
+                    (r, g, b)
+                }
+            }
+        };
+        let accent_rgb = match spec.accent_mode {
+            AccentColorMode::System => ((ar as u32) << 16) | ((ag as u32) << 8) | (ab as u32),
+            AccentColorMode::Custom => spec.custom_accent_rgb & 0x00FF_FFFF,
+        };
         let accent = rgba(ar, ag, ab, 1.0);
+        let (tr, tg, tb) = match spec.accent_mode {
+            AccentColorMode::System => read_accent_rgb(false),
+            AccentColorMode::Custom => rgb_parts(spec.custom_accent_rgb),
+        };
+        let tint_base = rgba(tr, tg, tb, 1.0);
         let light = rgba(255, 255, 255, 1.0);
         let dark = rgba(0, 0, 0, 1.0);
-        let accent_text = if contrast_ratio(accent, light) >= contrast_ratio(accent, dark) {
+        // Prefer crisp white toggle knobs on standard vivid accents (e.g. Win11 Blue #0078D4),
+        // switching to dark ink only on bright yellow/pastel colors.
+        let accent_text = if contrast_ratio(accent, light) >= 3.2
+            || contrast_ratio(accent, light) >= contrast_ratio(accent, dark)
+        {
             light
         } else {
             dark
@@ -223,6 +343,8 @@ impl ThemeColors {
         let mut colors = if is_dark {
             Self {
                 is_dark: true,
+                tint_surface: spec.tint_surface,
+                accent_rgb,
                 bg: rgba(32, 32, 32, 1.0),              // #202020 Win11 Flyout Dark
                 backdrop_tint: 0.0,
                 surface: rgba(43, 43, 43, 1.0),         // #2B2B2B Elevated card
@@ -251,6 +373,8 @@ impl ThemeColors {
         } else {
             Self {
                 is_dark: false,
+                tint_surface: spec.tint_surface,
+                accent_rgb,
                 bg: rgba(243, 243, 243, 1.0),           // #F3F3F3 Win11 Flyout Light
                 backdrop_tint: 0.0,
                 surface: rgba(251, 251, 251, 1.0),      // #FBFBFB Elevated card
@@ -277,9 +401,30 @@ impl ThemeColors {
                 window_border_colorref: 0x00D0D0D0,
             }
         };
-        let selection_strength = if is_dark { 0.17 } else { 0.12 };
+
+        if spec.tint_surface {
+            if is_dark {
+                colors.bg = lerp_color(rgba(28, 28, 30, 1.0), tint_base, 0.14);
+                colors.surface = lerp_color(rgba(40, 40, 44, 1.0), tint_base, 0.12);
+                colors.popup_surface = lerp_color(rgba(36, 36, 40, 1.0), tint_base, 0.13);
+                colors.surface_hover = lerp_color(rgba(52, 52, 56, 1.0), tint_base, 0.16);
+                colors.card_border = with_opacity(lerp_color(rgba(255, 255, 255, 1.0), accent, 0.35), 0.14);
+                colors.divider = with_opacity(lerp_color(rgba(255, 255, 255, 1.0), accent, 0.30), 0.11);
+                colors.window_border_colorref = color_to_colorref(lerp_color(rgba(68, 68, 68, 1.0), tint_base, 0.36));
+            } else {
+                colors.bg = lerp_color(rgba(246, 246, 248, 1.0), tint_base, 0.11);
+                colors.surface = lerp_color(rgba(255, 255, 255, 1.0), tint_base, 0.045);
+                colors.popup_surface = lerp_color(rgba(255, 255, 255, 1.0), tint_base, 0.06);
+                colors.surface_hover = lerp_color(colors.bg, tint_base, 0.12);
+                colors.card_border = with_opacity(lerp_color(rgba(0, 0, 0, 1.0), tint_base, 0.45), 0.13);
+                colors.divider = with_opacity(lerp_color(rgba(0, 0, 0, 1.0), tint_base, 0.40), 0.10);
+                colors.window_border_colorref = color_to_colorref(lerp_color(rgba(205, 205, 205, 1.0), tint_base, 0.36));
+            }
+        }
+
+        let selection_strength = if is_dark { 0.19 } else { 0.14 };
         colors.surface_active = lerp_color(colors.bg, colors.accent, selection_strength);
-        colors.selection_text = lerp_color(colors.accent, colors.text_primary, 0.36);
+        colors.selection_text = lerp_color(colors.accent, colors.text_primary, 0.34);
         if contrast_ratio(colors.selection_text, colors.surface_active) < 4.5 {
             colors.selection_text = colors.text_primary;
         }
@@ -288,19 +433,23 @@ impl ThemeColors {
 
     pub fn with_material(mut self, material: BackgroundMaterial) -> Self {
         self.backdrop_tint = match material {
-            BackgroundMaterial::Mica => 0.24,
-            BackgroundMaterial::MicaAlt => 0.40,
-            BackgroundMaterial::Acrylic => 0.54,
+            BackgroundMaterial::Mica => if self.tint_surface { 0.38 } else { 0.24 },
+            BackgroundMaterial::MicaAlt => if self.tint_surface { 0.50 } else { 0.40 },
+            BackgroundMaterial::Acrylic => if self.tint_surface { 0.60 } else { 0.54 },
             BackgroundMaterial::Solid => return self,
         };
 
-        // Let the DWM backdrop supply the hue for controls as well as the window.
+        // Let the DWM backdrop supply depth while preserving the chosen accent tint.
         let white = rgba(255, 255, 255, 1.0);
         let ink = if self.is_dark { white } else { rgba(19, 24, 28, 1.0) };
-        self.popup_surface = lerp_color(self.surface, self.accent, if self.is_dark { 0.045 } else { 0.025 });
-        self.surface = with_opacity(white, if self.is_dark { 0.075 } else { 0.30 });
+        self.popup_surface = lerp_color(self.popup_surface, self.accent, if self.is_dark { 0.045 } else { 0.025 });
+        self.surface = if self.tint_surface {
+            with_opacity(lerp_color(white, self.accent, if self.is_dark { 0.16 } else { 0.08 }), if self.is_dark { 0.10 } else { 0.42 })
+        } else {
+            with_opacity(white, if self.is_dark { 0.075 } else { 0.30 })
+        };
         self.surface_hover = with_opacity(ink, if self.is_dark { 0.105 } else { 0.07 });
-        self.surface_active = with_opacity(self.accent, if self.is_dark { 0.18 } else { 0.14 });
+        self.surface_active = with_opacity(self.accent, if self.is_dark { 0.20 } else { 0.15 });
         self.card_border = with_opacity(ink, 0.13);
         self.divider = with_opacity(ink, 0.09);
         self.slider_track = with_opacity(ink, 0.24);
@@ -323,15 +472,16 @@ pub fn wallpaper_surface(theme: ThemeColors, material: BackgroundMaterial, rgb: 
     D2D1_COLOR_F { r, g, b, a: 1.0 }
 }
 
-fn contrast_ratio(first: D2D1_COLOR_F, second: D2D1_COLOR_F) -> f32 {
-    fn luminance(color: D2D1_COLOR_F) -> f32 {
-        fn linear(channel: f32) -> f32 {
-            if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
-        }
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+fn relative_luminance(color: D2D1_COLOR_F) -> f32 {
+    fn linear(channel: f32) -> f32 {
+        if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
     }
-    let first = luminance(first);
-    let second = luminance(second);
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+fn contrast_ratio(first: D2D1_COLOR_F, second: D2D1_COLOR_F) -> f32 {
+    let first = relative_luminance(first);
+    let second = relative_luminance(second);
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }
 
@@ -432,5 +582,45 @@ pub fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
         g: a.g + (b.g - a.g) * t,
         b: a.b + (b.b - a.b) * t,
         a: a.a + (b.a - a.a) * t,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsl_roundtrip_and_custom_theme_tinting() {
+        for rgb in [0x0078D4, 0xE3008C, 0x10893E, 0xFFB900, 0x8764B8] {
+            let (h, s, l) = rgb_to_hsl(rgb);
+            let back = hsl_to_rgb(h, s, l);
+            let (r1, g1, b1) = rgb_parts(rgb);
+            let (r2, g2, b2) = rgb_parts(back);
+            assert!(r1.abs_diff(r2) <= 2 && g1.abs_diff(g2) <= 2 && b1.abs_diff(b2) <= 2);
+        }
+
+        let tinted = ThemeColors::resolve(ThemeSpec {
+            mode: ThemeMode::Light,
+            accent_mode: AccentColorMode::Custom,
+            custom_accent_rgb: 0xE3008C,
+            tint_surface: true,
+        });
+        let neutral = ThemeColors::resolve(ThemeSpec {
+            mode: ThemeMode::Light,
+            accent_mode: AccentColorMode::Custom,
+            custom_accent_rgb: 0xE3008C,
+            tint_surface: false,
+        });
+        // Tinted light pink background has noticeably higher R than G compared to neutral gray.
+        assert!(tinted.bg.r - tinted.bg.g > 0.05);
+        assert!((neutral.bg.r - neutral.bg.g).abs() < 0.001);
+        // Win11 blue accent keeps crisp white toggle knob.
+        let blue = ThemeColors::resolve(ThemeSpec {
+            mode: ThemeMode::Light,
+            accent_mode: AccentColorMode::Custom,
+            custom_accent_rgb: 0x0078D4,
+            tint_surface: true,
+        });
+        assert!(blue.accent_text.r > 0.9);
     }
 }

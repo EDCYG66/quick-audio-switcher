@@ -1,6 +1,6 @@
 [package]
 name = "quick-audio-switcher"
-version = "1.2.5"
+version = "1.2.6"
 edition = "2021"
 build = "build.rs"
 description = "Ultra-lightweight Win11-style audio playback and capture device quick switcher"

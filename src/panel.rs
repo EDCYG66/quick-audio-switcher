@@ -1,13 +1,14 @@
 use crate::audio::{AudioDevice, AudioTab, DeviceDetails, DeviceKind, VolumeState};
 use crate::config::{
-    is_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec, HotkeyTarget,
-    PanelSize, PopupKind, ThemeMode,
+    is_autostart_enabled, AccentColorMode, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec,
+    HotkeyTarget, PanelSize, PopupKind,
 };
 use crate::display;
 use crate::mixer::{MixerRow, ICON_PX};
 use crate::theme::{
-    create_window_target, lerp_color, rgba, supports_window_materials, transparency_enabled,
-    ui_font_family, wallpaper_surface, ThemeColors, WindowAppearance,
+    create_window_target, hsl_to_rgb, lerp_color, rgb_parts, rgb_to_hsl, rgba,
+    supports_window_materials, transparency_enabled, ui_font_family, wallpaper_surface,
+    ThemeColors, ThemeSpec, WindowAppearance,
 };
 use crate::wallpaper::WallpaperTint;
 use crate::updater::{self, Status as UpdateStatus};
@@ -50,9 +51,9 @@ pub const MIN_PANEL_HEIGHT_DIP: f32 = 280.0;
 pub const MIN_FONT_PERCENT: u32 = 85;
 pub const MAX_FONT_PERCENT: u32 = 125;
 const HEADER_H: f32 = 48.0;
-const TAB_LEFT: f32 = 14.0;
+const TAB_LEFT: f32 = 12.0;
 const HOME_BUTTON_INSET: f32 = 114.0;
-const TAB_BUTTON_GAP: f32 = 8.0;
+const TAB_BUTTON_GAP: f32 = 6.0;
 const BANNER_H: f32 = 28.0;
 const ROW_H: f32 = 50.0;
 const DEVICE_SLIDE_SECONDS: f32 = 0.22;
@@ -66,10 +67,16 @@ const MIXER_ROW_H: f32 = 42.0;
 const MIXER_PADDING: f32 = 8.0;
 pub(crate) const MAX_MIXER_ROWS: usize = 4;
 const SETTINGS_BODY_H: f32 = 350.0;
+const GENERAL_SETTINGS_H: f32 = 342.0;
+const APPEARANCE_SETTINGS_H: f32 = 434.0;
 const HOTKEY_ROW_H: f32 = 44.0;
 const VOLUME_SETTINGS_H: f32 = 86.0;
 const FONT_SETTINGS_H: f32 = 44.0;
 const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
+const PRESET_ACCENT_COLORS: [u32; 16] = [
+    0x0078D4, 0x0099BC, 0x00B7C3, 0x10893E, 0xFFB900, 0xF7630C, 0xE81123, 0xE3008C,
+    0x8764B8, 0xB146C2, 0xEA005E, 0xD13438, 0x498205, 0x515C6B, 0x7A7574, 0x847545,
+];
 const PAGE_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 const PAGE_SLIDE_DIP: f32 = 8.0;
 const DEVICE_POPUP_CARD_H: f32 = 326.0;
@@ -99,6 +106,12 @@ pub enum HitTarget {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
+    AccentModeSystem,
+    AccentModeCustom,
+    AccentSwatch(u32),
+    AccentHueSlider,
+    AccentLightSlider,
+    SettingTintSurface,
     MaterialPicker,
     MaterialChoice(BackgroundMaterial),
     SettingSyncComm,
@@ -125,17 +138,27 @@ pub enum HitTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorSliderKind {
+    Hue,
+    Lightness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     General,
+    Appearance,
     Hotkeys,
     Updates,
     About,
 }
 
 impl SettingsPage {
-    const TABS: [(Self, &'static str); 4] = [
-        (Self::General, "通用"), (Self::Hotkeys, "快捷键"),
-        (Self::Updates, "更新"), (Self::About, "关于"),
+    const TABS: [(Self, &'static str); 5] = [
+        (Self::General, "通用"),
+        (Self::Appearance, "外观"),
+        (Self::Hotkeys, "快捷键"),
+        (Self::Updates, "更新"),
+        (Self::About, "关于"),
     ];
 
     fn index(self) -> f32 { self as u8 as f32 }
@@ -246,12 +269,15 @@ struct AnimState {
     thumb_drag_t: f32,
     /// 0.0 = System, 1.0 = Light, 2.0 = Dark
     theme_pill_x: f32,
+    /// 0.0 = System, 1.0 = Custom
+    accent_mode_pill_x: f32,
     /// Smooth toggle switch positions (0.0 = OFF, 1.0 = ON)
     toggle_sync_t: f32,
     toggle_auto_t: f32,
     toggle_osd_t: f32,
     toggle_volume_osd_t: f32,
     toggle_pin_t: f32,
+    toggle_tint_t: f32,
     /// Real-time microphone level meter (0.0..=1.0)
     mic_level: f32,
     /// Floating peak-hold dot for mic meter (0.0..=1.0)
@@ -270,11 +296,13 @@ impl Default for AnimState {
             thumb_hover_t: 0.0,
             thumb_drag_t: 0.0,
             theme_pill_x: 0.0,
+            accent_mode_pill_x: 0.0,
             toggle_sync_t: 1.0,
             toggle_auto_t: 0.0,
             toggle_osd_t: 1.0,
             toggle_volume_osd_t: 1.0,
             toggle_pin_t: 1.0,
+            toggle_tint_t: 1.0,
             mic_level: 0.0,
             mic_peak_hold: 0.0,
             mic_peak_hold_timer: 0.0,
@@ -326,6 +354,10 @@ pub struct PanelView {
     pub selected_index: Option<usize>,
     pub hover_target: HitTarget,
     pub drag_volume: Option<f32>,
+    pub drag_color: Option<ColorSliderKind>,
+    pub custom_hue: f32,
+    pub hue_rect: D2D_RECT_F,
+    pub light_rect: D2D_RECT_F,
     pub mixer_open: bool,
     pub mixer_rows: Vec<MixerRow>,
     mixer_scroll: usize,
@@ -434,7 +466,7 @@ impl PanelView {
                 rt: None,
                 has_backdrop: false,
                 supports_materials: false,
-                theme: ThemeColors::for_mode(ThemeMode::System),
+                theme: ThemeColors::resolve(ThemeSpec::from_config(cfg)),
                 wallpaper: WallpaperTint::default(),
                 wallpaper_background: None,
                 eye_outline,
@@ -470,6 +502,10 @@ impl PanelView {
                 selected_index: None,
                 hover_target: HitTarget::None,
                 drag_volume: None,
+                drag_color: None,
+                custom_hue: rgb_to_hsl(cfg.custom_accent_rgb).0,
+                hue_rect: D2D_RECT_F::default(),
+                light_rect: D2D_RECT_F::default(),
                 mixer_open: false,
                 mixer_rows: Vec::new(),
                 mixer_scroll: 0,
@@ -533,7 +569,8 @@ impl PanelView {
 
     fn settings_height(&self) -> f32 {
         HEADER_H + match self.settings_page {
-            SettingsPage::General => SETTINGS_BODY_H + VOLUME_SETTINGS_H + FONT_SETTINGS_H,
+            SettingsPage::General => GENERAL_SETTINGS_H,
+            SettingsPage::Appearance => APPEARANCE_SETTINGS_H,
             SettingsPage::Hotkeys => SETTINGS_BODY_H + 64.0 + HOTKEY_ROW_H,
             SettingsPage::Updates => 254.0,
             SettingsPage::About => 195.0,
@@ -575,11 +612,13 @@ impl PanelView {
         self.anim.thumb_hover_t = 0.0;
         self.anim.thumb_drag_t = 0.0;
         self.anim.theme_pill_x = cfg.theme_mode.index() as f32;
+        self.anim.accent_mode_pill_x = cfg.accent_color_mode.index() as f32;
         self.anim.toggle_sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
         self.anim.toggle_auto_t = if is_autostart_enabled() { 1.0 } else { 0.0 };
         self.anim.toggle_osd_t = if cfg.show_osd { 1.0 } else { 0.0 };
         self.anim.toggle_volume_osd_t = u8::from(cfg.show_volume_osd) as f32;
         self.anim.toggle_pin_t = u8::from(cfg.pin_tray_icon) as f32;
+        self.anim.toggle_tint_t = u8::from(cfg.tint_window_with_accent) as f32;
         self.anim.mic_level = 0.0;
         self.anim.mic_peak_hold = 0.0;
         self.anim.mic_peak_hold_timer = 0.0;
@@ -673,9 +712,11 @@ impl PanelView {
         let drag_target = if self.drag_volume.is_some() { 1.0 } else { 0.0 };
         active |= exp_smooth(&mut self.anim.thumb_drag_t, drag_target, 22.0, dt, 0.005);
 
-        // 4. Settings 3-mode theme pill & toggle switches
+        // 4. Settings theme/accent pills & toggle switches
         let theme_target = cfg.theme_mode.index() as f32;
         active |= exp_smooth(&mut self.anim.theme_pill_x, theme_target, 18.0, dt, 0.002);
+        let accent_mode_target = cfg.accent_color_mode.index() as f32;
+        active |= exp_smooth(&mut self.anim.accent_mode_pill_x, accent_mode_target, 18.0, dt, 0.002);
 
         if self.show_settings && self.settings_page == SettingsPage::General {
             let sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
@@ -688,6 +729,9 @@ impl PanelView {
             active |= exp_smooth(&mut self.anim.toggle_osd_t, osd_t, 20.0, dt, 0.004);
             active |= exp_smooth(&mut self.anim.toggle_volume_osd_t, volume_osd_t, 20.0, dt, 0.004);
             active |= exp_smooth(&mut self.anim.toggle_pin_t, pin_t, 20.0, dt, 0.004);
+        } else if self.show_settings && self.settings_page == SettingsPage::Appearance {
+            let tint_t = u8::from(cfg.tint_window_with_accent) as f32;
+            active |= exp_smooth(&mut self.anim.toggle_tint_t, tint_t, 20.0, dt, 0.004);
         }
 
         // 5. Live microphone level meter (fast attack + smooth decay + peak hold)
@@ -888,7 +932,7 @@ impl PanelView {
     }
 
     pub fn prepare_appearance(&mut self, cfg: &AppConfig) -> WindowAppearance {
-        self.theme = ThemeColors::for_mode(cfg.theme_mode);
+        self.theme = ThemeColors::resolve(ThemeSpec::from_config(cfg));
         self.supports_materials = supports_window_materials(self.hwnd);
         if !self.supports_materials {
             self.material_menu_open = false;
@@ -898,8 +942,10 @@ impl PanelView {
         } else {
             BackgroundMaterial::Solid
         };
-        self.wallpaper_background = if matches!(material, BackgroundMaterial::Mica | BackgroundMaterial::MicaAlt) {
-            // Retain a wallpaper-tinted client background even when the native surface turns neutral.
+        self.wallpaper_background = if !cfg.tint_window_with_accent
+            && matches!(material, BackgroundMaterial::Mica | BackgroundMaterial::MicaAlt)
+        {
+            // Retain a wallpaper-tinted client background when accent surface tinting is off.
             self.wallpaper.color(self.anchor_monitor).map(|rgb| wallpaper_surface(self.theme, material, rgb))
         } else { None };
         WindowAppearance {
@@ -994,9 +1040,36 @@ impl PanelView {
         hit_target(&self.hitboxes, x_dip, y_dip)
     }
 
+    pub fn theme_accent_rgb(&self) -> u32 {
+        self.theme.accent_rgb
+    }
+
     pub fn volume_from_x(&self, x_dip: f32) -> f32 {
         let w = (self.slider_rect.right - self.slider_rect.left).max(1.0);
         ((x_dip - self.slider_rect.left) / w).clamp(0.0, 1.0)
+    }
+
+    pub fn color_from_slider_x(&mut self, kind: ColorSliderKind, x_dip: f32, current_rgb: u32) -> u32 {
+        let (h0, s0, l0) = rgb_to_hsl(current_rgb);
+        match kind {
+            ColorSliderKind::Hue => {
+                let w = (self.hue_rect.right - self.hue_rect.left).max(1.0);
+                let t = ((x_dip - self.hue_rect.left) / w).clamp(0.0, 1.0);
+                let h = t * 360.0;
+                self.custom_hue = h;
+                let s = if s0 < 0.2 { 0.80 } else { s0 };
+                let l = l0.clamp(0.28, 0.72);
+                hsl_to_rgb(h, s, l)
+            }
+            ColorSliderKind::Lightness => {
+                let w = (self.light_rect.right - self.light_rect.left).max(1.0);
+                let t = ((x_dip - self.light_rect.left) / w).clamp(0.0, 1.0);
+                let l = 0.22 + t * 0.56;
+                let h = if s0 < 0.05 { self.custom_hue } else { h0 };
+                let s = if s0 < 0.15 { 0.75 } else { s0 };
+                hsl_to_rgb(h, s, l)
+            }
+        }
     }
 
     pub fn take_drag_volume(&mut self) -> Option<f32> {
@@ -2148,10 +2221,135 @@ impl PanelView {
             return;
         }
 
+        if self.settings_page == SettingsPage::Appearance {
+            self.draw_appearance_settings(
+                rt, theme, cfg, b_surface, b_hover, b_border, b_divider,
+                b_text, b_sub, b_active, b_accent, b_selection_text, b_danger,
+            );
+            return;
+        }
+
+        let mut y = HEADER_H + 10.0;
+
+        // Toggle 1: Sync Communications
+        self.draw_toggle_row(
+            rt,
+            theme,
+            y,
+            "同步切换默认通信设备",
+            "语音/会议软件跟随切换",
+            self.anim.toggle_sync_t,
+            HitTarget::SettingSyncComm,
+            b_hover,
+            b_text,
+            b_sub,
+        );
+        y += 46.0;
+
+        // Toggle 2: Autostart
+        self.draw_toggle_row(
+            rt,
+            theme,
+            y,
+            "开机自动启动",
+            "登录 Windows 时静默驻留托盘",
+            self.anim.toggle_auto_t,
+            HitTarget::SettingAutostart,
+            b_hover,
+            b_text,
+            b_sub,
+        );
+        y += 46.0;
+
+        // Toggle 3: Corner OSD
+        self.draw_toggle_row(
+            rt,
+            theme,
+            y,
+            "设备切换提示",
+            "轮换时弹出 · 停留时间",
+            self.anim.toggle_osd_t,
+            HitTarget::SettingShowOsd,
+            b_hover,
+            b_text,
+            b_sub,
+        );
+        self.draw_popup_duration(rt, y, cfg, PopupKind::Device, b_surface, b_hover, b_border, b_text, b_sub);
+        y += 50.0;
+
+        if self.supports_tray_pin {
+            self.draw_toggle_row(
+                rt,
+                theme,
+                y,
+                "固定到任务栏托盘",
+                "图标始终显示在任务栏可见区",
+                self.anim.toggle_pin_t,
+                HitTarget::SettingPinTray,
+                b_hover,
+                b_text,
+                b_sub,
+            );
+        } else {
+            self.draw_setting_button(
+                rt, y + 3.0, "任务栏托盘图标", "打开 Windows 设置", HitTarget::OpenTraySettings,
+                b_surface, b_hover, b_border, b_text, b_accent, false,
+            );
+        }
+        y += 50.0;
+
+        self.draw_toggle_row(
+            rt,
+            theme,
+            y,
+            "音量浮窗",
+            "快捷键弹出 · 停留时间",
+            self.anim.toggle_volume_osd_t,
+            HitTarget::SettingShowVolumeOsd,
+            b_hover,
+            b_text,
+            b_sub,
+        );
+        self.draw_popup_duration(rt, y, cfg, PopupKind::Volume, b_surface, b_hover, b_border, b_text, b_sub);
+        y += 46.0;
+
+        self.draw_aligned_setting_button(
+            rt,
+            y,
+            "音量浮窗位置",
+            "预览并拖动",
+            HitTarget::SettingMoveVolumeOsd,
+            b_surface,
+            b_hover,
+            b_border,
+            b_text,
+        );
+        y += VOLUME_SETTINGS_H - 46.0;
+
+        self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_appearance_settings(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        theme: &ThemeColors,
+        cfg: &AppConfig,
+        b_surface: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_divider: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sub: &ID2D1SolidColorBrush,
+        b_active: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_selection_text: &ID2D1SolidColorBrush,
+        b_danger: &ID2D1SolidColorBrush,
+    ) {
         unsafe {
             let mut y = HEADER_H + 10.0;
 
-            // Theme 3-mode selector: 跟随系统 | 浅色 | 深色
+            // 1. Theme 3-mode selector: 跟随系统 | 浅色 | 深色
             draw_text(
                 rt,
                 "外观主题",
@@ -2172,19 +2370,11 @@ impl PanelView {
                 bottom: y + 33.0,
             };
             rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: seg_box,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                },
+                &D2D1_ROUNDED_RECT { rect: seg_box, radiusX: 6.0, radiusY: 6.0 },
                 b_surface,
             );
             rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: seg_box,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                },
+                &D2D1_ROUNDED_RECT { rect: seg_box, radiusX: 6.0, radiusY: 6.0 },
                 b_border,
                 1.0,
                 None,
@@ -2197,7 +2387,6 @@ impl PanelView {
                 (HitTarget::ThemeLight, "浅色"),
                 (HitTarget::ThemeDark, "深色"),
             ];
-
             for (i, (tgt, _)) in targets.iter().enumerate() {
                 let r = D2D_RECT_F {
                     left: inner_l + i as f32 * inner_w,
@@ -2207,21 +2396,12 @@ impl PanelView {
                 };
                 if self.hover_target == *tgt && cfg.theme_mode.index() != i {
                     rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 4.5,
-                            radiusY: 4.5,
-                        },
+                        &D2D1_ROUNDED_RECT { rect: r, radiusX: 4.5, radiusY: 4.5 },
                         b_hover,
                     );
                 }
-                self.hitboxes.push(HitBox {
-                    rect: r,
-                    target: tgt.clone(),
-                });
+                self.hitboxes.push(HitBox { rect: r, target: tgt.clone() });
             }
-
-            // Smoothly sliding theme indicator pill
             let pill_x = inner_l + self.anim.theme_pill_x.clamp(0.0, 2.0) * inner_w;
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -2236,7 +2416,6 @@ impl PanelView {
                 },
                 b_active,
             );
-
             let active_idx = self.anim.theme_pill_x.round() as usize;
             for (i, (_, label)) in targets.iter().enumerate() {
                 let r = D2D_RECT_F {
@@ -2254,114 +2433,312 @@ impl PanelView {
                 );
             }
 
-            y += 86.0;
+            // 2. Background material row is rendered at MATERIAL_ROW_Y (= HEADER_H + 50) at the end
+            // so its dropdown menu floats above the controls below.
+            y += 84.0;
             rt.DrawLine(
                 D2D_POINT_2F { x: 14.0, y },
-                D2D_POINT_2F {
-                    x: self.width_dip - 14.0,
-                    y,
-                },
+                D2D_POINT_2F { x: self.width_dip - 14.0, y },
                 b_divider,
                 1.0,
                 None,
             );
             y += 8.0;
 
-            // Toggle 1: Sync Communications
-            self.draw_toggle_row(
+            // 3. Theme accent color mode: 跟随系统 | 自定义
+            draw_text(
                 rt,
-                theme,
-                y,
-                "同步切换默认通信设备",
-                "语音/会议软件跟随切换",
-                self.anim.toggle_sync_t,
-                HitTarget::SettingSyncComm,
-                b_hover,
+                "主题颜色",
+                &self.font_title,
+                D2D_RECT_F { left: 18.0, top: y + 1.0, right: 118.0, bottom: y + 35.0 },
                 b_text,
-                b_sub,
             );
-            y += 46.0;
-
-            // Toggle 2: Autostart
-            self.draw_toggle_row(
-                rt,
-                theme,
-                y,
-                "开机自动启动",
-                "登录 Windows 时静默驻留托盘",
-                self.anim.toggle_auto_t,
-                HitTarget::SettingAutostart,
-                b_hover,
-                b_text,
-                b_sub,
+            let mode_box = D2D_RECT_F {
+                left: 120.0,
+                top: y + 3.0,
+                right: self.width_dip - 14.0,
+                bottom: y + 33.0,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: mode_box, radiusX: 6.0, radiusY: 6.0 },
+                b_surface,
             );
-            y += 46.0;
-
-            // Toggle 3: Corner OSD
-            self.draw_toggle_row(
-                rt,
-                theme,
-                y,
-                "设备切换提示",
-                "轮换时弹出 · 停留时间",
-                self.anim.toggle_osd_t,
-                HitTarget::SettingShowOsd,
-                b_hover,
-                b_text,
-                b_sub,
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: mode_box, radiusX: 6.0, radiusY: 6.0 },
+                b_border,
+                1.0,
+                None,
             );
-            self.draw_popup_duration(rt, y, cfg, PopupKind::Device, b_surface, b_hover, b_border, b_text, b_sub);
-            y += 50.0;
-
-            if self.supports_tray_pin {
-                self.draw_toggle_row(
+            let m_l = mode_box.left + 2.0;
+            let m_w = (mode_box.right - mode_box.left - 4.0) * 0.5;
+            let accent_modes = [
+                (HitTarget::AccentModeSystem, "跟随系统"),
+                (HitTarget::AccentModeCustom, "自定义"),
+            ];
+            for (i, (tgt, _)) in accent_modes.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: m_l + i as f32 * m_w,
+                    top: mode_box.top + 2.0,
+                    right: m_l + (i + 1) as f32 * m_w,
+                    bottom: mode_box.bottom - 2.0,
+                };
+                if self.hover_target == *tgt && cfg.accent_color_mode.index() != i {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: r, radiusX: 4.5, radiusY: 4.5 },
+                        b_hover,
+                    );
+                }
+                self.hitboxes.push(HitBox { rect: r, target: tgt.clone() });
+            }
+            let apill_x = m_l + self.anim.accent_mode_pill_x.clamp(0.0, 1.0) * m_w;
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: apill_x,
+                        top: mode_box.top + 2.0,
+                        right: apill_x + m_w,
+                        bottom: mode_box.bottom - 2.0,
+                    },
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                },
+                b_active,
+            );
+            let amode_idx = self.anim.accent_mode_pill_x.round() as usize;
+            for (i, (_, label)) in accent_modes.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: m_l + i as f32 * m_w,
+                    top: mode_box.top + 2.0,
+                    right: m_l + (i + 1) as f32 * m_w,
+                    bottom: mode_box.bottom - 2.0,
+                };
+                draw_text(
                     rt,
-                    theme,
-                    y,
-                    "固定到任务栏托盘",
-                    "图标始终显示在任务栏可见区",
-                    self.anim.toggle_pin_t,
-                    HitTarget::SettingPinTray,
-                    b_hover,
-                    b_text,
-                    b_sub,
-                );
-            } else {
-                self.draw_setting_button(
-                    rt, y + 3.0, "任务栏托盘图标", "打开 Windows 设置", HitTarget::OpenTraySettings,
-                    b_surface, b_hover, b_border, b_text, b_accent, false,
+                    label,
+                    &self.font_sub_center,
+                    r,
+                    if i == amode_idx { b_selection_text } else { b_sub },
                 );
             }
-            y += 50.0;
+            y += 38.0;
 
+            // 4. Current color caption + hex preview badge
+            let active_rgb = theme.accent_rgb;
+            let hex_label = format!("#{:06X}", active_rgb);
+            let caption = if cfg.accent_color_mode == AccentColorMode::System {
+                "系统主题色（点选下方即可自定义）"
+            } else {
+                "自定义主题色（点选色块或拖滑块）"
+            };
+            draw_text(
+                rt,
+                caption,
+                &self.font_sub,
+                D2D_RECT_F { left: 18.0, top: y, right: self.width_dip - 92.0, bottom: y + 18.0 },
+                b_sub,
+            );
+            let dot = D2D_RECT_F {
+                left: self.width_dip - 88.0,
+                top: y + 3.5,
+                right: self.width_dip - 77.0,
+                bottom: y + 14.5,
+            };
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: dot, radiusX: 3.0, radiusY: 3.0 },
+                b_accent,
+            );
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: dot, radiusX: 3.0, radiusY: 3.0 },
+                b_border,
+                1.0,
+                None,
+            );
+            draw_text(
+                rt,
+                &hex_label,
+                &self.font_pct,
+                D2D_RECT_F { left: self.width_dip - 75.0, top: y, right: self.width_dip - 14.0, bottom: y + 18.0 },
+                b_sub,
+            );
+            y += 22.0;
+
+            // 5. 2x8 Windows 11 color preset swatch grid
+            let cols = 8usize;
+            let sw_gap = 6.0;
+            let grid_l = 18.0;
+            let grid_r = self.width_dip - 16.0;
+            let sw_w = ((grid_r - grid_l) - sw_gap * (cols as f32 - 1.0)) / cols as f32;
+            let sw_h = 24.0;
+            for (idx, &rgb) in PRESET_ACCENT_COLORS.iter().enumerate() {
+                let row = idx / cols;
+                let col = idx % cols;
+                let left = grid_l + col as f32 * (sw_w + sw_gap);
+                let top = y + row as f32 * (sw_h + sw_gap);
+                let rect = D2D_RECT_F { left, top, right: left + sw_w, bottom: top + sw_h };
+                let target = HitTarget::AccentSwatch(rgb);
+                let hovered = self.hover_target == target;
+                let selected = cfg.accent_color_mode == AccentColorMode::Custom
+                    && (cfg.custom_accent_rgb & 0x00FF_FFFF) == rgb;
+                self.hitboxes.push(HitBox { rect, target });
+
+                let (r, g, b) = rgb_parts(rgb);
+                if let Ok(sw_brush) = rt.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None) {
+                    let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 5.0, radiusY: 5.0 };
+                    rt.FillRoundedRectangle(&rounded, &sw_brush);
+                    if selected {
+                        let inner = D2D_RECT_F {
+                            left: rect.left + 2.0,
+                            top: rect.top + 2.0,
+                            right: rect.right - 2.0,
+                            bottom: rect.bottom - 2.0,
+                        };
+                        if let Ok(ring) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.92), None) {
+                            rt.DrawRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: inner, radiusX: 3.5, radiusY: 3.5 },
+                                &ring,
+                                1.6,
+                                None,
+                            );
+                        }
+                        rt.DrawRoundedRectangle(&rounded, b_text, 1.2, None);
+                    } else if hovered {
+                        rt.DrawRoundedRectangle(&rounded, b_text, 1.4, None);
+                    } else {
+                        rt.DrawRoundedRectangle(&rounded, b_border, 0.8, None);
+                    }
+                }
+            }
+            y += sw_h * 2.0 + sw_gap + 10.0;
+
+            // 6. Live custom color sliders (Hue & Lightness)
+            let slider_rgb = if cfg.accent_color_mode == AccentColorMode::Custom {
+                cfg.custom_accent_rgb
+            } else {
+                active_rgb
+            };
+            let (cur_h, cur_s, cur_l) = rgb_to_hsl(slider_rgb);
+            let display_h = if cur_s < 0.05 { self.custom_hue } else { cur_h };
+
+            // Hue rainbow bar
+            let track_l = 58.0;
+            let track_r = self.width_dip - 16.0;
+            draw_text(
+                rt,
+                "色相",
+                &self.font_sub,
+                D2D_RECT_F { left: 18.0, top: y, right: 54.0, bottom: y + 22.0 },
+                b_sub,
+            );
+            let hue_track = D2D_RECT_F { left: track_l, top: y + 6.0, right: track_r, bottom: y + 16.0 };
+            self.hue_rect = hue_track;
+            self.hitboxes.push(HitBox {
+                rect: D2D_RECT_F { left: track_l - 4.0, top: y, right: track_r + 4.0, bottom: y + 22.0 },
+                target: HitTarget::AccentHueSlider,
+            });
+            let segs = 36usize;
+            let seg_w = (hue_track.right - hue_track.left) / segs as f32;
+            for i in 0..segs {
+                let h = (i as f32 + 0.5) / segs as f32 * 360.0;
+                let (r, g, b) = rgb_parts(hsl_to_rgb(h, 0.85, 0.52));
+                if let Ok(sb) = rt.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None) {
+                    let sr = D2D_RECT_F {
+                        left: hue_track.left + i as f32 * seg_w,
+                        top: hue_track.top,
+                        right: (hue_track.left + (i + 1) as f32 * seg_w + 0.6).min(hue_track.right),
+                        bottom: hue_track.bottom,
+                    };
+                    rt.FillRectangle(&sr, &sb);
+                }
+            }
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: hue_track, radiusX: 3.0, radiusY: 3.0 },
+                b_border,
+                1.0,
+                None,
+            );
+            let hx = hue_track.left + (display_h / 360.0).clamp(0.0, 1.0) * (hue_track.right - hue_track.left);
+            let hy = (hue_track.top + hue_track.bottom) * 0.5;
+            if let Ok(white_b) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: hx, y: hy }, radiusX: 7.0, radiusY: 7.0 }, &white_b);
+            }
+            rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: hx, y: hy }, radiusX: 7.0, radiusY: 7.0 }, b_border, 1.0, None);
+            let (hr, hg, hb) = rgb_parts(hsl_to_rgb(display_h, 0.85, 0.50));
+            if let Ok(hb_brush) = rt.CreateSolidColorBrush(&rgba(hr, hg, hb, 1.0), None) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: hx, y: hy }, radiusX: 4.5, radiusY: 4.5 }, &hb_brush);
+            }
+            y += 26.0;
+
+            // Lightness bar
+            draw_text(
+                rt,
+                "明度",
+                &self.font_sub,
+                D2D_RECT_F { left: 18.0, top: y, right: 54.0, bottom: y + 22.0 },
+                b_sub,
+            );
+            let light_track = D2D_RECT_F { left: track_l, top: y + 6.0, right: track_r, bottom: y + 16.0 };
+            self.light_rect = light_track;
+            self.hitboxes.push(HitBox {
+                rect: D2D_RECT_F { left: track_l - 4.0, top: y, right: track_r + 4.0, bottom: y + 22.0 },
+                target: HitTarget::AccentLightSlider,
+            });
+            let l_segs = 24usize;
+            let l_seg_w = (light_track.right - light_track.left) / l_segs as f32;
+            let l_sat = if cur_s < 0.15 { 0.75 } else { cur_s };
+            for i in 0..l_segs {
+                let l = 0.22 + (i as f32 + 0.5) / l_segs as f32 * 0.56;
+                let (r, g, b) = rgb_parts(hsl_to_rgb(display_h, l_sat, l));
+                if let Ok(sb) = rt.CreateSolidColorBrush(&rgba(r, g, b, 1.0), None) {
+                    let sr = D2D_RECT_F {
+                        left: light_track.left + i as f32 * l_seg_w,
+                        top: light_track.top,
+                        right: (light_track.left + (i + 1) as f32 * l_seg_w + 0.6).min(light_track.right),
+                        bottom: light_track.bottom,
+                    };
+                    rt.FillRectangle(&sr, &sb);
+                }
+            }
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: light_track, radiusX: 3.0, radiusY: 3.0 },
+                b_border,
+                1.0,
+                None,
+            );
+            let lt = ((cur_l - 0.22) / 0.56).clamp(0.0, 1.0);
+            let lx = light_track.left + lt * (light_track.right - light_track.left);
+            let ly = (light_track.top + light_track.bottom) * 0.5;
+            if let Ok(white_b) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) {
+                rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: lx, y: ly }, radiusX: 7.0, radiusY: 7.0 }, &white_b);
+            }
+            rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: lx, y: ly }, radiusX: 7.0, radiusY: 7.0 }, b_border, 1.0, None);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: lx, y: ly }, radiusX: 4.5, radiusY: 4.5 }, b_accent);
+            y += 28.0;
+
+            // 7. Surface tint toggle
             self.draw_toggle_row(
                 rt,
                 theme,
                 y,
-                "音量浮窗",
-                "快捷键弹出 · 停留时间",
-                self.anim.toggle_volume_osd_t,
-                HitTarget::SettingShowVolumeOsd,
+                "主题色渲染界面背景",
+                "整体背景与卡片柔和融入主题色",
+                self.anim.toggle_tint_t,
+                HitTarget::SettingTintSurface,
                 b_hover,
                 b_text,
                 b_sub,
             );
-            self.draw_popup_duration(rt, y, cfg, PopupKind::Volume, b_surface, b_hover, b_border, b_text, b_sub);
             y += 46.0;
 
-            self.draw_aligned_setting_button(
-                rt,
-                y,
-                "音量浮窗位置",
-                "预览并拖动",
-                HitTarget::SettingMoveVolumeOsd,
-                b_surface,
-                b_hover,
-                b_border,
-                b_text,
+            rt.DrawLine(
+                D2D_POINT_2F { x: 14.0, y },
+                D2D_POINT_2F { x: self.width_dip - 14.0, y },
+                b_divider,
+                1.0,
+                None,
             );
-            y += VOLUME_SETTINGS_H - 46.0;
+            y += 4.0;
 
+            // 8. Font size stepper
             draw_text(rt, "字体大小", &self.font_title, D2D_RECT_F {
                 left: 18.0, top: y, right: 156.0, bottom: y + 40.0,
             }, b_text);
@@ -3384,7 +3761,7 @@ fn measure_settings_labels(dwrite: &IDWriteFactory, font: &IDWriteTextFormat) ->
 }
 
 fn settings_tab_widths(labels: [f32; SettingsPage::TABS.len()], panel_width: f32) -> [f32; SettingsPage::TABS.len()] {
-    let preferred = labels.map(|label| (label + 14.0).max(45.0));
+    let preferred = labels.map(|label| (label + 12.0).max(38.0));
     let minimum = labels.map(|label| label + 4.0);
     let available = panel_width - HOME_BUTTON_INSET - TAB_BUTTON_GAP - TAB_LEFT - 2.0;
     let minimum_total = minimum.iter().sum::<f32>();

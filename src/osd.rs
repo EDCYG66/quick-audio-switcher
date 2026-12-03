@@ -5,7 +5,7 @@ use crate::frame_clock::{FrameClock, WM_APP_FRAME};
 use crate::mixer::{MixerRow, SessionMixer};
 use crate::panel::{draw_chevron, draw_mixer_contents, hit_target, HitBox, HitTarget, MixerLayout, PanelBrushes, MAX_MIXER_ROWS};
 use crate::theme::{
-    apply_window_appearance, create_window_target, ui_font_family, ThemeColors, WindowAppearance,
+    apply_window_appearance, create_window_target, ui_font_family, ThemeColors, ThemeSpec, WindowAppearance,
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -267,7 +267,7 @@ pub fn init_osd() -> windows::core::Result<()> {
     }
 }
 
-pub fn show_osd(notice: Notice, theme_mode: ThemeMode, material: BackgroundMaterial) {
+pub fn show_osd(notice: Notice, theme_spec: ThemeSpec, material: BackgroundMaterial) {
     // A topmost overlay can disrupt exclusive presentation even when it never takes focus.
     if exclusive_fullscreen() {
         let window = OSD_STATE.with_borrow(|cell| cell.as_ref().map(|state| state.hwnd));
@@ -287,7 +287,7 @@ pub fn show_osd(notice: Notice, theme_mode: ThemeMode, material: BackgroundMater
         Notice::Device { .. } => (None, notice.hold_ms()),
         Notice::Volume { position, preview, .. } => (*position, if *preview { VOLUME_PREVIEW_MS } else { notice.hold_ms() }),
     };
-    let theme = ThemeColors::for_mode(theme_mode);
+    let theme = ThemeColors::resolve(theme_spec);
     let appearance = WindowAppearance {
         is_dark: theme.is_dark,
         border_color: theme.window_border_colorref,

@@ -20,21 +20,21 @@ mod wallpaper;
 
 use audio::{AudioDevice, AudioManager, AudioTab, WM_APP_AUDIO_CHANGED};
 use config::{
-    is_autostart_enabled, set_autostart_enabled, AppConfig, BackgroundMaterial, HotkeyAction,
-    HotkeySpec, HotkeyTarget, PopupKind, ThemeMode, VolumeOsdPosition,
+    is_autostart_enabled, set_autostart_enabled, AccentColorMode, AppConfig, BackgroundMaterial,
+    HotkeyAction, HotkeySpec, HotkeyTarget, PopupKind, ThemeMode, VolumeOsdPosition,
 };
 use frame_clock::{FrameClock, WM_APP_FRAME};
 use instance::{Instance, WM_APP_SHOW_PANEL};
 use mixer::SessionMixer;
 use media::{MediaController, TrackDirection};
 use panel::{
-    apply_window_layout, HitTarget, PanelView, SettingsPage, WindowLayout, MAX_FONT_PERCENT,
-    MIN_FONT_PERCENT, MIN_PANEL_HEIGHT_DIP, MIN_PANEL_WIDTH_DIP,
+    apply_window_layout, ColorSliderKind, HitTarget, PanelView, SettingsPage, WindowLayout,
+    MAX_FONT_PERCENT, MIN_FONT_PERCENT, MIN_PANEL_HEIGHT_DIP, MIN_PANEL_WIDTH_DIP,
 };
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use theme::{apply_window_appearance, WindowAppearance};
+use theme::{apply_window_appearance, rgb_to_hsl, ThemeSpec, WindowAppearance};
 use tray::{
     TrayIcon, CMD_CYCLE_NEXT, CMD_CYCLE_THEME, CMD_DEVICE_BASE, CMD_EXIT, CMD_OPEN_PANEL,
     CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_SYNC_COMM, TRAY_PIN_TIMER, WM_APP_TRAY,
@@ -136,7 +136,7 @@ struct UiActions {
     destroy_window: bool,
     open_taskbar_settings: bool,
     open_location: Option<HSTRING>,
-    osd: Option<(osd::Notice, ThemeMode, BackgroundMaterial)>,
+    osd: Option<(osd::Notice, ThemeSpec, BackgroundMaterial)>,
     dismiss_volume_osd: bool,
     context_menu: Option<(Vec<AudioDevice>, bool, bool, ThemeMode)>,
 }
@@ -244,8 +244,8 @@ fn run_actions(hwnd: HWND, actions: UiActions) {
         if actions.preview_volume {
             with_app(|app| app.audio.play_volume_preview());
         }
-        if let Some((notice, mode, material)) = actions.osd {
-            osd::show_osd(notice, mode, material);
+        if let Some((notice, theme_spec, material)) = actions.osd {
+            osd::show_osd(notice, theme_spec, material);
         }
         if actions.dismiss_volume_osd {
             osd::dismiss_volume();
@@ -695,7 +695,7 @@ impl AppState {
         actions
     }
 
-    fn volume_notice(&self, preview: bool) -> (osd::Notice, ThemeMode, BackgroundMaterial) {
+    fn volume_notice(&self, preview: bool) -> (osd::Notice, ThemeSpec, BackgroundMaterial) {
         let volume = &self.audio.playback_volume;
         (
             osd::Notice::Volume {
@@ -705,7 +705,7 @@ impl AppState {
                 preview,
                 hold_ms: self.config.popup_hold_ms(PopupKind::Volume),
             },
-            self.config.theme_mode,
+            ThemeSpec::from_config(&self.config),
             self.config.background_material,
         )
     }
@@ -740,8 +740,32 @@ impl AppState {
         true
     }
 
+    fn update_color_drag(&mut self, x_dip: f32) -> bool {
+        let Some(kind) = self.panel.drag_color else {
+            return false;
+        };
+        let current = if self.config.accent_color_mode == AccentColorMode::Custom {
+            self.config.custom_accent_rgb
+        } else {
+            self.panel.theme_accent_rgb()
+        };
+        let next_rgb = self.panel.color_from_slider_x(kind, x_dip, current);
+        self.config.accent_color_mode = AccentColorMode::Custom;
+        self.config.custom_accent_rgb = next_rgb;
+        self.panel.prepare_appearance(&self.config);
+        true
+    }
+
+    fn finish_color_drag(&mut self) -> bool {
+        if self.panel.drag_color.take().is_none() {
+            return false;
+        }
+        self.config.save();
+        true
+    }
+
     fn finish_drags(&mut self) -> bool {
-        self.finish_volume_drag() | self.finish_mixer_drag()
+        self.finish_volume_drag() | self.finish_mixer_drag() | self.finish_color_drag()
     }
 
     fn refresh_mixer(&mut self) -> bool {
@@ -916,7 +940,7 @@ impl AppState {
                     tab,
                     hold_ms: self.config.popup_hold_ms(PopupKind::Device),
                 },
-                self.config.theme_mode,
+                ThemeSpec::from_config(&self.config),
                 self.config.background_material,
             ))
         });
@@ -1130,6 +1154,47 @@ impl AppState {
             HitTarget::ThemeSystem => return self.apply_theme_mode(ThemeMode::System),
             HitTarget::ThemeLight => return self.apply_theme_mode(ThemeMode::Light),
             HitTarget::ThemeDark => return self.apply_theme_mode(ThemeMode::Dark),
+            HitTarget::AccentModeSystem => {
+                self.config.accent_color_mode = AccentColorMode::System;
+                self.config.save();
+                actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+                actions.start_anim = true;
+            }
+            HitTarget::AccentModeCustom => {
+                self.config.accent_color_mode = AccentColorMode::Custom;
+                self.panel.custom_hue = rgb_to_hsl(self.config.custom_accent_rgb).0;
+                self.config.save();
+                actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+                actions.start_anim = true;
+            }
+            HitTarget::AccentSwatch(rgb) => {
+                self.config.accent_color_mode = AccentColorMode::Custom;
+                self.config.custom_accent_rgb = rgb;
+                self.panel.custom_hue = rgb_to_hsl(rgb).0;
+                self.config.save();
+                actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+                actions.start_anim = true;
+            }
+            HitTarget::AccentHueSlider => {
+                self.panel.drag_color = Some(ColorSliderKind::Hue);
+                self.update_color_drag(x_dip);
+                actions.set_capture = true;
+                actions.start_anim = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::AccentLightSlider => {
+                self.panel.drag_color = Some(ColorSliderKind::Lightness);
+                self.update_color_drag(x_dip);
+                actions.set_capture = true;
+                actions.start_anim = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::SettingTintSurface => {
+                self.config.tint_window_with_accent = !self.config.tint_window_with_accent;
+                self.config.save();
+                actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+                actions.start_anim = true;
+            }
             HitTarget::MaterialPicker => {
                 self.panel.material_menu_open = !self.panel.material_menu_open;
                 actions.repaint_now = true;
@@ -1927,7 +1992,10 @@ unsafe extern "system" fn panel_wnd_proc(
                 let scale = app.panel.scale();
                 let x_dip = x_px / scale;
                 let y_dip = y_px / scale;
-                if app.mixer_drag.is_some() {
+                if app.panel.drag_color.is_some() {
+                    app.update_color_drag(x_dip);
+                    UiActions { repaint_now: true, ..Default::default() }
+                } else if app.mixer_drag.is_some() {
                     app.update_mixer_drag(x_dip);
                     UiActions { repaint: true, ..Default::default() }
                 } else if app.panel.drag_volume.is_some() {
@@ -1957,7 +2025,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSELEAVE => {
             let actions = with_app(|app| {
                 app.tracking_mouse = false;
-                if app.panel.drag_volume.is_none() && app.mixer_drag.is_none() && app.panel.hover_target != HitTarget::None {
+                if app.panel.drag_volume.is_none() && app.mixer_drag.is_none() && app.panel.drag_color.is_none() && app.panel.hover_target != HitTarget::None {
                     let was_slider = app.panel.hover_target == HitTarget::VolumeSlider;
                     app.panel.hover_target = HitTarget::None;
                     UiActions {
@@ -1999,16 +2067,19 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             let actions = with_app(|app| {
                 let master_drag = app.panel.drag_volume.is_some();
+                let color_drag = app.panel.drag_color.is_some();
                 if msg == WM_LBUTTONUP {
                     let (x_px, _) = lparam_xy(lparam);
                     let x = x_px / app.panel.scale();
                     if master_drag {
                         app.panel.drag_volume = Some(app.panel.volume_from_x(x));
                     }
+                    app.update_color_drag(x);
                     app.update_mixer_drag(x);
                 }
                 if app.finish_drags() {
                     UiActions {
+                        appearance: color_drag.then(|| app.panel.prepare_appearance(&app.config)),
                         release_capture: msg == WM_LBUTTONUP,
                         preview_volume: master_drag && msg == WM_LBUTTONUP
                             && app.audio.playback_volume.level > 0.001
@@ -2029,7 +2100,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let actions = with_app(|app| {
-                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.device_popup.is_some() || delta == 0 {
+                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.drag_color.is_some() || app.panel.device_popup.is_some() || delta == 0 {
                     return UiActions::default();
                 }
                 if app.panel.show_settings {

@@ -206,6 +206,22 @@ impl ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AccentColorMode {
+    #[default]
+    System,
+    Custom,
+}
+
+impl AccentColorMode {
+    pub fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::Custom => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BackgroundMaterial {
     Mica,
     MicaAlt,
@@ -258,6 +274,12 @@ pub struct AppConfig {
     /// UI Theme: System / Light / Dark
     pub theme_mode: ThemeMode,
     pub background_material: BackgroundMaterial,
+    /// Accent color source: follow Windows personalization or use custom RGB
+    pub accent_color_mode: AccentColorMode,
+    /// Custom accent color packed as 0xRRGGBB
+    pub custom_accent_rgb: u32,
+    /// Tint the overall window background, cards, and borders with the active theme color
+    pub tint_window_with_accent: bool,
     pub pin_tray_icon: bool,
     /// Also switch Default Communications device when switching Default device
     pub sync_communications: bool,
@@ -295,6 +317,9 @@ impl Default for AppConfig {
         Self {
             theme_mode: ThemeMode::System,
             background_material: BackgroundMaterial::Solid,
+            accent_color_mode: AccentColorMode::System,
+            custom_accent_rgb: 0x0078D4,
+            tint_window_with_accent: true,
             pin_tray_icon: true,
             sync_communications: true,
             show_osd: true,
@@ -589,8 +614,11 @@ mod tests {
         assert!(!cfg.device_hotkey("dev-1").is_valid());
         assert!(cfg.device_hotkeys.is_empty());
 
-        // Backward compatibility: JSON without device_hotkeys deserializes cleanly
+        // Backward compatibility: JSON without device_hotkeys or accent fields deserializes cleanly
         let legacy: AppConfig = serde_json::from_str("{}").expect("legacy deserialize");
         assert!(legacy.device_hotkeys.is_empty());
+        assert_eq!(legacy.accent_color_mode, AccentColorMode::System);
+        assert_eq!(legacy.custom_accent_rgb, 0x0078D4);
+        assert!(legacy.tint_window_with_accent);
     }
 }
