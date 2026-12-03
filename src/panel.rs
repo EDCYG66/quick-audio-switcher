@@ -69,6 +69,7 @@ pub(crate) const MAX_MIXER_ROWS: usize = 4;
 const SETTINGS_BODY_H: f32 = 350.0;
 const GENERAL_SETTINGS_H: f32 = 342.0;
 const APPEARANCE_SETTINGS_H: f32 = 434.0;
+const ACRYLIC_TRANSPARENCY_ROW_H: f32 = 36.0;
 const HOTKEY_ROW_H: f32 = 44.0;
 const VOLUME_SETTINGS_H: f32 = 86.0;
 const FONT_SETTINGS_H: f32 = 44.0;
@@ -112,6 +113,7 @@ pub enum HitTarget {
     AccentHueSlider,
     AccentLightSlider,
     SettingTintSurface,
+    AcrylicTransparencySlider,
     MaterialPicker,
     MaterialChoice(BackgroundMaterial),
     SettingSyncComm,
@@ -355,9 +357,12 @@ pub struct PanelView {
     pub hover_target: HitTarget,
     pub drag_volume: Option<f32>,
     pub drag_color: Option<ColorSliderKind>,
+    pub drag_acrylic: bool,
     pub custom_hue: f32,
     pub hue_rect: D2D_RECT_F,
     pub light_rect: D2D_RECT_F,
+    pub acrylic_rect: D2D_RECT_F,
+    acrylic_selected: bool,
     pub mixer_open: bool,
     pub mixer_rows: Vec<MixerRow>,
     mixer_scroll: usize,
@@ -503,9 +508,12 @@ impl PanelView {
                 hover_target: HitTarget::None,
                 drag_volume: None,
                 drag_color: None,
+                drag_acrylic: false,
                 custom_hue: rgb_to_hsl(cfg.custom_accent_rgb).0,
                 hue_rect: D2D_RECT_F::default(),
                 light_rect: D2D_RECT_F::default(),
+                acrylic_rect: D2D_RECT_F::default(),
+                acrylic_selected: cfg.background_material == BackgroundMaterial::Acrylic,
                 mixer_open: false,
                 mixer_rows: Vec::new(),
                 mixer_scroll: 0,
@@ -570,7 +578,14 @@ impl PanelView {
     fn settings_height(&self) -> f32 {
         HEADER_H + match self.settings_page {
             SettingsPage::General => GENERAL_SETTINGS_H,
-            SettingsPage::Appearance => APPEARANCE_SETTINGS_H,
+            SettingsPage::Appearance => {
+                APPEARANCE_SETTINGS_H
+                    + if self.supports_materials && self.acrylic_selected {
+                        ACRYLIC_TRANSPARENCY_ROW_H
+                    } else {
+                        0.0
+                    }
+            }
             SettingsPage::Hotkeys => SETTINGS_BODY_H + 64.0 + HOTKEY_ROW_H,
             SettingsPage::Updates => 254.0,
             SettingsPage::About => 195.0,
@@ -942,6 +957,7 @@ impl PanelView {
         } else {
             BackgroundMaterial::Solid
         };
+        self.acrylic_selected = cfg.background_material == BackgroundMaterial::Acrylic;
         self.wallpaper_background = if !cfg.tint_window_with_accent
             && matches!(material, BackgroundMaterial::Mica | BackgroundMaterial::MicaAlt)
         {
@@ -962,6 +978,14 @@ impl PanelView {
         if has_backdrop {
             self.theme = self.theme.with_material(material);
         }
+    }
+
+    pub fn refresh_theme_live(&mut self, cfg: &AppConfig) {
+        let mut theme = ThemeColors::resolve(ThemeSpec::from_config(cfg));
+        if self.has_backdrop {
+            theme = theme.with_material(cfg.background_material);
+        }
+        self.theme = theme;
     }
 
     pub fn needs_backdrop_refresh(&self) -> bool {
@@ -1070,6 +1094,11 @@ impl PanelView {
                 hsl_to_rgb(h, s, l)
             }
         }
+    }
+
+    pub fn acrylic_transparency_from_x(&self, x_dip: f32) -> u32 {
+        let w = (self.acrylic_rect.right - self.acrylic_rect.left).max(1.0);
+        (((x_dip - self.acrylic_rect.left) / w).clamp(0.0, 1.0) * 100.0).round() as u32
     }
 
     pub fn take_drag_volume(&mut self) -> Option<f32> {
@@ -2436,6 +2465,78 @@ impl PanelView {
             // 2. Background material row is rendered at MATERIAL_ROW_Y (= HEADER_H + 50) at the end
             // so its dropdown menu floats above the controls below.
             y += 84.0;
+            if self.supports_materials && cfg.background_material == BackgroundMaterial::Acrylic {
+                let pct = cfg.acrylic_transparency.min(100);
+                let frac = pct as f32 / 100.0;
+                draw_text(
+                    rt,
+                    "背景透明度",
+                    &self.font_title,
+                    D2D_RECT_F { left: 18.0, top: y, right: 118.0, bottom: y + 32.0 },
+                    b_text,
+                );
+                let track = D2D_RECT_F {
+                    left: 124.0,
+                    top: y + 14.0,
+                    right: self.width_dip - 56.0,
+                    bottom: y + 18.0,
+                };
+                self.acrylic_rect = track;
+                self.hitboxes.push(HitBox {
+                    rect: D2D_RECT_F {
+                        left: track.left - 6.0,
+                        top: y + 2.0,
+                        right: track.right + 6.0,
+                        bottom: y + 30.0,
+                    },
+                    target: HitTarget::AcrylicTransparencySlider,
+                });
+                if let Ok(track_brush) = rt.CreateSolidColorBrush(&theme.slider_track, None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: track, radiusX: 2.0, radiusY: 2.0 },
+                        &track_brush,
+                    );
+                }
+                let thumb_x = track.left + frac * (track.right - track.left);
+                let thumb_y = (track.top + track.bottom) * 0.5;
+                if thumb_x > track.left + 1.0 {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { right: thumb_x, ..track },
+                            radiusX: 2.0,
+                            radiusY: 2.0,
+                        },
+                        b_accent,
+                    );
+                }
+                let active_thumb = self.drag_acrylic || self.hover_target == HitTarget::AcrylicTransparencySlider;
+                let outer_r = if active_thumb { 7.5 } else { 6.8 };
+                let inner_r = if self.drag_acrylic { 4.2 } else if active_thumb { 4.8 } else { 4.3 };
+                if let Ok(outer_b) = rt.CreateSolidColorBrush(&theme.slider_thumb_outer, None) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: thumb_y }, radiusX: outer_r, radiusY: outer_r },
+                        &outer_b,
+                    );
+                }
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: thumb_y }, radiusX: outer_r, radiusY: outer_r },
+                    b_border,
+                    1.0,
+                    None,
+                );
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: thumb_y }, radiusX: inner_r, radiusY: inner_r },
+                    b_accent,
+                );
+                draw_text(
+                    rt,
+                    &format!("{pct}%"),
+                    &self.font_pct,
+                    D2D_RECT_F { left: self.width_dip - 52.0, top: y, right: self.width_dip - 14.0, bottom: y + 32.0 },
+                    b_sub,
+                );
+                y += ACRYLIC_TRANSPARENCY_ROW_H;
+            }
             rt.DrawLine(
                 D2D_POINT_2F { x: 14.0, y },
                 D2D_POINT_2F { x: self.width_dip - 14.0, y },

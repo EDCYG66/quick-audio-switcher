@@ -274,6 +274,8 @@ pub struct AppConfig {
     /// UI Theme: System / Light / Dark
     pub theme_mode: ThemeMode,
     pub background_material: BackgroundMaterial,
+    /// Custom Acrylic backdrop transparency percentage (0 = opaque, 100 = clearest frost)
+    pub acrylic_transparency: u32,
     /// Accent color source: follow Windows personalization or use custom RGB
     pub accent_color_mode: AccentColorMode,
     /// Custom accent color packed as 0xRRGGBB
@@ -317,6 +319,7 @@ impl Default for AppConfig {
         Self {
             theme_mode: ThemeMode::System,
             background_material: BackgroundMaterial::Solid,
+            acrylic_transparency: 45,
             accent_color_mode: AccentColorMode::System,
             custom_accent_rgb: 0x0078D4,
             tint_window_with_accent: true,
@@ -620,5 +623,6 @@ mod tests {
         assert_eq!(legacy.accent_color_mode, AccentColorMode::System);
         assert_eq!(legacy.custom_accent_rgb, 0x0078D4);
         assert!(legacy.tint_window_with_accent);
+        assert_eq!(legacy.acrylic_transparency, 45);
     }
 }

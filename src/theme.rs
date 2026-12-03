@@ -82,6 +82,7 @@ pub struct ThemeSpec {
     pub accent_mode: AccentColorMode,
     pub custom_accent_rgb: u32,
     pub tint_surface: bool,
+    pub acrylic_transparency: u32,
 }
 
 impl ThemeSpec {
@@ -91,6 +92,7 @@ impl ThemeSpec {
             accent_mode: cfg.accent_color_mode,
             custom_accent_rgb: cfg.custom_accent_rgb,
             tint_surface: cfg.tint_window_with_accent,
+            acrylic_transparency: cfg.acrylic_transparency.min(100),
         }
     }
 }
@@ -99,6 +101,7 @@ impl ThemeSpec {
 pub struct ThemeColors {
     pub is_dark: bool,
     pub tint_surface: bool,
+    pub acrylic_transparency: u32,
     pub accent_rgb: u32,
     pub bg: D2D1_COLOR_F,
     backdrop_tint: f32,
@@ -287,6 +290,7 @@ impl ThemeColors {
             accent_mode: AccentColorMode::System,
             custom_accent_rgb: 0x0078D4,
             tint_surface: true,
+            acrylic_transparency: 45,
         })
     }
 
@@ -344,6 +348,7 @@ impl ThemeColors {
             Self {
                 is_dark: true,
                 tint_surface: spec.tint_surface,
+                acrylic_transparency: spec.acrylic_transparency.min(100),
                 accent_rgb,
                 bg: rgba(32, 32, 32, 1.0),              // #202020 Win11 Flyout Dark
                 backdrop_tint: 0.0,
@@ -374,6 +379,7 @@ impl ThemeColors {
             Self {
                 is_dark: false,
                 tint_surface: spec.tint_surface,
+                acrylic_transparency: spec.acrylic_transparency.min(100),
                 accent_rgb,
                 bg: rgba(243, 243, 243, 1.0),           // #F3F3F3 Win11 Flyout Light
                 backdrop_tint: 0.0,
@@ -432,21 +438,31 @@ impl ThemeColors {
     }
 
     pub fn with_material(mut self, material: BackgroundMaterial) -> Self {
+        let acrylic_t = self.acrylic_transparency.min(100) as f32 / 100.0;
+        let acrylic_alpha = (1.0 - acrylic_t) * 0.92;
         self.backdrop_tint = match material {
             BackgroundMaterial::Mica => if self.tint_surface { 0.38 } else { 0.24 },
             BackgroundMaterial::MicaAlt => if self.tint_surface { 0.50 } else { 0.40 },
-            BackgroundMaterial::Acrylic => if self.tint_surface { 0.60 } else { 0.54 },
+            BackgroundMaterial::Acrylic => acrylic_alpha,
             BackgroundMaterial::Solid => return self,
         };
 
         // Let the DWM backdrop supply depth while preserving the chosen accent tint.
         let white = rgba(255, 255, 255, 1.0);
         let ink = if self.is_dark { white } else { rgba(19, 24, 28, 1.0) };
+        let surface_scale = if material == BackgroundMaterial::Acrylic {
+            1.0 - acrylic_t * 0.42
+        } else {
+            1.0
+        };
         self.popup_surface = lerp_color(self.popup_surface, self.accent, if self.is_dark { 0.045 } else { 0.025 });
         self.surface = if self.tint_surface {
-            with_opacity(lerp_color(white, self.accent, if self.is_dark { 0.16 } else { 0.08 }), if self.is_dark { 0.10 } else { 0.42 })
+            with_opacity(
+                lerp_color(white, self.accent, if self.is_dark { 0.16 } else { 0.08 }),
+                (if self.is_dark { 0.10 } else { 0.42 }) * surface_scale,
+            )
         } else {
-            with_opacity(white, if self.is_dark { 0.075 } else { 0.30 })
+            with_opacity(white, (if self.is_dark { 0.075 } else { 0.30 }) * surface_scale)
         };
         self.surface_hover = with_opacity(ink, if self.is_dark { 0.105 } else { 0.07 });
         self.surface_active = with_opacity(self.accent, if self.is_dark { 0.20 } else { 0.15 });
@@ -604,12 +620,14 @@ mod tests {
             accent_mode: AccentColorMode::Custom,
             custom_accent_rgb: 0xE3008C,
             tint_surface: true,
+            acrylic_transparency: 45,
         });
         let neutral = ThemeColors::resolve(ThemeSpec {
             mode: ThemeMode::Light,
             accent_mode: AccentColorMode::Custom,
             custom_accent_rgb: 0xE3008C,
             tint_surface: false,
+            acrylic_transparency: 45,
         });
         // Tinted light pink background has noticeably higher R than G compared to neutral gray.
         assert!(tinted.bg.r - tinted.bg.g > 0.05);
@@ -620,7 +638,24 @@ mod tests {
             accent_mode: AccentColorMode::Custom,
             custom_accent_rgb: 0x0078D4,
             tint_surface: true,
+            acrylic_transparency: 45,
         });
         assert!(blue.accent_text.r > 0.9);
+        // Higher Acrylic transparency lowers backdrop clear alpha monotonically.
+        let opaque_acrylic = ThemeColors::resolve(ThemeSpec {
+            mode: ThemeMode::Light,
+            accent_mode: AccentColorMode::Custom,
+            custom_accent_rgb: 0x0078D4,
+            tint_surface: true,
+            acrylic_transparency: 10,
+        }).with_material(BackgroundMaterial::Acrylic);
+        let clear_acrylic = ThemeColors::resolve(ThemeSpec {
+            mode: ThemeMode::Light,
+            accent_mode: AccentColorMode::Custom,
+            custom_accent_rgb: 0x0078D4,
+            tint_surface: true,
+            acrylic_transparency: 90,
+        }).with_material(BackgroundMaterial::Acrylic);
+        assert!(opaque_acrylic.clear_color(true).a > clear_acrylic.clear_color(true).a + 0.6);
     }
 }

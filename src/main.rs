@@ -752,7 +752,7 @@ impl AppState {
         let next_rgb = self.panel.color_from_slider_x(kind, x_dip, current);
         self.config.accent_color_mode = AccentColorMode::Custom;
         self.config.custom_accent_rgb = next_rgb;
-        self.panel.prepare_appearance(&self.config);
+        self.panel.refresh_theme_live(&self.config);
         true
     }
 
@@ -764,8 +764,31 @@ impl AppState {
         true
     }
 
+    fn update_acrylic_drag(&mut self, x_dip: f32) -> bool {
+        if !self.panel.drag_acrylic {
+            return false;
+        }
+        let next = self.panel.acrylic_transparency_from_x(x_dip);
+        if self.config.acrylic_transparency != next {
+            self.config.acrylic_transparency = next;
+            self.panel.refresh_theme_live(&self.config);
+        }
+        true
+    }
+
+    fn finish_acrylic_drag(&mut self) -> bool {
+        if !std::mem::take(&mut self.panel.drag_acrylic) {
+            return false;
+        }
+        self.config.save();
+        true
+    }
+
     fn finish_drags(&mut self) -> bool {
-        self.finish_volume_drag() | self.finish_mixer_drag() | self.finish_color_drag()
+        self.finish_volume_drag()
+            | self.finish_mixer_drag()
+            | self.finish_color_drag()
+            | self.finish_acrylic_drag()
     }
 
     fn refresh_mixer(&mut self) -> bool {
@@ -1195,6 +1218,12 @@ impl AppState {
                 actions.appearance = Some(self.panel.prepare_appearance(&self.config));
                 actions.start_anim = true;
             }
+            HitTarget::AcrylicTransparencySlider => {
+                self.panel.drag_acrylic = true;
+                self.update_acrylic_drag(x_dip);
+                actions.set_capture = true;
+                actions.repaint_now = true;
+            }
             HitTarget::MaterialPicker => {
                 self.panel.material_menu_open = !self.panel.material_menu_open;
                 actions.repaint_now = true;
@@ -1206,6 +1235,7 @@ impl AppState {
                     self.config.save();
                 }
                 actions.appearance = Some(self.panel.prepare_appearance(&self.config));
+                actions.resize = Some((self.compute_panel_layout(), false));
             }
             HitTarget::SettingSyncComm => {
                 self.config.sync_communications = !self.config.sync_communications;
@@ -1992,7 +2022,10 @@ unsafe extern "system" fn panel_wnd_proc(
                 let scale = app.panel.scale();
                 let x_dip = x_px / scale;
                 let y_dip = y_px / scale;
-                if app.panel.drag_color.is_some() {
+                if app.panel.drag_acrylic {
+                    app.update_acrylic_drag(x_dip);
+                    UiActions { repaint_now: true, ..Default::default() }
+                } else if app.panel.drag_color.is_some() {
                     app.update_color_drag(x_dip);
                     UiActions { repaint_now: true, ..Default::default() }
                 } else if app.mixer_drag.is_some() {
@@ -2025,7 +2058,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSELEAVE => {
             let actions = with_app(|app| {
                 app.tracking_mouse = false;
-                if app.panel.drag_volume.is_none() && app.mixer_drag.is_none() && app.panel.drag_color.is_none() && app.panel.hover_target != HitTarget::None {
+                if app.panel.drag_volume.is_none() && app.mixer_drag.is_none() && app.panel.drag_color.is_none() && !app.panel.drag_acrylic && app.panel.hover_target != HitTarget::None {
                     let was_slider = app.panel.hover_target == HitTarget::VolumeSlider;
                     app.panel.hover_target = HitTarget::None;
                     UiActions {
@@ -2074,6 +2107,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     if master_drag {
                         app.panel.drag_volume = Some(app.panel.volume_from_x(x));
                     }
+                    app.update_acrylic_drag(x);
                     app.update_color_drag(x);
                     app.update_mixer_drag(x);
                 }
@@ -2100,10 +2134,21 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let actions = with_app(|app| {
-                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.drag_color.is_some() || app.panel.device_popup.is_some() || delta == 0 {
+                if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.drag_color.is_some() || app.panel.drag_acrylic || app.panel.device_popup.is_some() || delta == 0 {
                     return UiActions::default();
                 }
                 if app.panel.show_settings {
+                    if app.panel.hover_target == HitTarget::AcrylicTransparencySlider {
+                        let cur = app.config.acrylic_transparency.min(100) as i32;
+                        let next = (cur + if delta > 0 { 5 } else { -5 }).clamp(0, 100) as u32;
+                        if app.config.acrylic_transparency != next {
+                            app.config.acrylic_transparency = next;
+                            app.config.save();
+                            app.panel.refresh_theme_live(&app.config);
+                            return UiActions { repaint_now: true, ..Default::default() };
+                        }
+                        return UiActions::default();
+                    }
                     app.panel.scroll_settings(-f32::from(delta) * 44.0 / 120.0);
                     return UiActions { repaint_now: true, ..Default::default() };
                 }
