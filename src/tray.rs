@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -123,6 +123,27 @@ impl TrayIcon {
         } else {
             self.add(tooltip);
         }
+    }
+
+    pub fn show_output_failure(&self, device_name: &str, reason: &str) {
+        let mut notice = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_UID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_WARNING | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        let title = "播放设备检测失败";
+        for (target, ch) in notice.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *target = ch;
+        }
+        let message = format!("{reason}\n{device_name}");
+        let message_capacity = notice.szInfo.len() - 1;
+        for (target, ch) in notice.szInfo[..message_capacity].iter_mut().zip(message.encode_utf16()) {
+            *target = ch;
+        }
+        unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &notice); }
     }
 }
 

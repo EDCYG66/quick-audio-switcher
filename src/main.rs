@@ -913,6 +913,12 @@ impl AppState {
 
     fn handle_audio_change(&mut self, visible: bool) -> UiActions {
         let changes = self.audio.take_changes();
+        if let Some((device, reason)) = &changes.output_failure {
+            self.tray.show_output_failure(device, reason);
+        }
+        if changes.only_output_test_finished() {
+            return UiActions::default();
+        }
         let topology = changes.device_list_changed();
         let release_capture = (topology || changes.defaults_changed(AudioTab::Playback))
             && self.finish_drags();

@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use crate::volume_preview::VolumePreview;
 use windows::core::{implement, GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
@@ -10,7 +10,9 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
     IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -24,6 +26,9 @@ pub const WM_APP_AUDIO_CHANGED: u32 = 0x8000 + 20; // WM_APP + 20
 const PLAYBACK_CHANGED: u32 = 1;
 const CAPTURE_CHANGED: u32 = 2;
 const DEVICE_LIST_CHANGED: u32 = 4;
+const OUTPUT_TEST_FINISHED: u32 = 8;
+const OUTPUT_SETTLE_TIME: Duration = Duration::from_millis(350);
+const OUTPUT_RETRY_TIME: Duration = Duration::from_millis(450);
 
 // Standard Windows Property Keys
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -174,14 +179,20 @@ impl AudioUpdates {
     }
 
     fn publish(&self, flags: u32, notice: Option<(AudioTab, String)>) {
+        self.update_pending(flags, |pending| {
+            if let Some(notice) = notice {
+                pending.notice = Some(notice);
+            }
+        });
+    }
+
+    fn update_pending(&self, flags: u32, update: impl FnOnce(&mut AudioChanges)) {
         let mut pending = self.pending.lock().unwrap();
         // A single switch can change several roles. Merge notifications that are
         // already waiting for the window to read them.
         let already_posted = pending.flags != 0;
         pending.flags |= flags;
-        if let Some(notice) = notice {
-            pending.notice = Some(notice);
-        }
+        update(&mut pending);
         if !already_posted {
             let result = unsafe {
                 PostMessageW(HWND(self.hwnd as _), WM_APP_AUDIO_CHANGED, WPARAM(0), LPARAM(0))
@@ -395,8 +406,8 @@ impl Drop for MicMonitor {
 }
 
 enum SwitchTarget {
-    Device(String),
-    Next(Vec<String>),
+    Device { id: String, name: String },
+    Next(Vec<AudioDevice>),
 }
 
 struct DeviceSwitch {
@@ -457,13 +468,38 @@ fn run_audio_worker(
 ) {
     let mut monitor: Option<MicMonitor> = None;
     let mut monitor_id: Option<String> = None;
+    let mut output_test: Option<OutputTest> = None;
     loop {
-        let command = if let Some(id) = &monitor_id {
-            let delay = if monitor.is_some() { 10 } else { 250 };
-            match commands.recv_timeout(Duration::from_millis(delay)) {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+        let mic_delay = monitor_id.as_ref().map(|_| {
+            Duration::from_millis(if monitor.is_some() { 10 } else { 250 })
+        });
+        let test_delay = output_test.as_ref()
+            .map(|test| test.due.saturating_duration_since(Instant::now()));
+        let wait = mic_delay.into_iter().chain(test_delay).min();
+        let event = match wait {
+            Some(delay) => commands.recv_timeout(delay),
+            None => commands.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let command = match event {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if output_test.as_ref().is_some_and(|test| test.due <= Instant::now()) {
+                    let test = output_test.take().unwrap();
+                    if let Err(reason) = test.check(enumerator) {
+                        if test.retry {
+                            output_test = Some(OutputTest {
+                                due: Instant::now() + OUTPUT_RETRY_TIME,
+                                retry: false,
+                                ..test
+                            });
+                        } else {
+                            updates.update_pending(OUTPUT_TEST_FINISHED, |pending| {
+                                pending.output_failure = Some((test.name, reason));
+                            });
+                        }
+                    }
+                } else if let Some(id) = &monitor_id {
                     if let Some(active) = &monitor {
                         match active.poll_peak() {
                             Ok(value) => peak.store(value.to_bits(), Ordering::Relaxed),
@@ -475,12 +511,9 @@ fn run_audio_worker(
                     } else {
                         monitor = open_mic_monitor(enumerator, id);
                     }
-                    continue;
                 }
+                continue;
             }
-        } else {
-            let Ok(command) = commands.recv() else { return };
-            command
         };
         match command {
             AudioCommand::Monitor(id) => {
@@ -491,21 +524,118 @@ fn run_audio_worker(
             }
             AudioCommand::Switch(request) => {
                 let tab = request.tab;
-                let id = match request.target {
-                    SwitchTarget::Device(id) => id,
-                    SwitchTarget::Next(ids) => {
+                let (id, name) = match request.target {
+                    SwitchTarget::Device { id, name } => (id, name),
+                    SwitchTarget::Next(devices) => {
                         let current = get_default_id(enumerator, tab.flow(), eConsole);
-                        let next = ids.iter().position(|id| Some(id) == current.as_ref())
+                        let next = devices.iter().position(|device| Some(&device.id) == current.as_ref())
                             .map_or(0, |index| index + 1);
-                        let Some(id) = ids.get(next).or_else(|| ids.first()) else { continue };
-                        id.clone()
+                        let Some(device) = devices.get(next).or_else(|| devices.first()) else { continue };
+                        (device.id.clone(), output_label(device))
                     }
                 };
+                if tab == AudioTab::Playback {
+                    updates.pending.lock().unwrap().output_failure = None;
+                }
                 let switched = set_default_endpoint_com(&id, request.sync_communications);
+                if tab == AudioTab::Playback {
+                    output_test = Some(OutputTest {
+                        id: id.clone(),
+                        name,
+                        sync_communications: request.sync_communications,
+                        due: Instant::now() + OUTPUT_SETTLE_TIME,
+                        retry: true,
+                    });
+                }
                 // Reconcile even after partial failures or if Windows sent no notification.
                 let notice = (switched && request.show_notice).then_some((tab, id));
                 updates.publish(tab.change_flag(), notice);
             }
+        }
+    }
+}
+
+struct OutputTest {
+    id: String,
+    name: String,
+    sync_communications: bool,
+    due: Instant,
+    retry: bool,
+}
+
+impl OutputTest {
+    fn check(&self, enumerator: &IMMDeviceEnumerator) -> Result<(), &'static str> {
+        unsafe {
+            let device = enumerator.GetDevice(&windows::core::HSTRING::from(&self.id))
+                .map_err(|_| "目标设备已断开或不可用")?;
+            if device.GetState().ok() != Some(DEVICE_STATE_ACTIVE) {
+                return Err("目标设备已断开或不可用");
+            }
+            if [eConsole, eMultimedia].into_iter().any(|role| {
+                get_default_id(enumerator, eRender, role).as_deref() != Some(self.id.as_str())
+            }) {
+                return Err("Windows 未将目标设为默认播放设备");
+            }
+            if self.sync_communications
+                && get_default_id(enumerator, eRender, eCommunications).as_deref() != Some(self.id.as_str())
+            {
+                return Err("Windows 未将目标设为默认通信设备");
+            }
+            let open_stream = || {
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let format = client.GetMixFormat()?;
+                if format.is_null() {
+                    return Err(windows::core::Error::from_hresult(E_FAIL));
+                }
+                let opened = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST, 0, 0, format, None,
+                );
+                CoTaskMemFree(Some(format.cast()));
+                opened
+            };
+            open_stream().map_err(|error| match error.code() {
+                AUDCLNT_E_DEVICE_IN_USE => "设备可能被其他应用独占",
+                AUDCLNT_E_DEVICE_INVALIDATED => "目标设备已断开或不可用",
+                AUDCLNT_E_SERVICE_NOT_RUNNING => "Windows 音频服务未运行",
+                _ => "Windows 无法初始化此设备的共享播放流",
+            })
+        }
+    }
+}
+
+fn output_label(device: &AudioDevice) -> String {
+    if device.subtitle.trim().is_empty() { device.name.clone() } else { device.subtitle.clone() }
+}
+
+#[cfg(test)]
+mod output_test {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Windows with an active default shared-mode playback device"]
+    fn checks_the_actual_default_output_and_reports_unavailable_devices() {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let result = (|| {
+                let enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator, None, CLSCTX_ALL,
+                ).map_err(|_| "Windows 音频设备枚举失败")?;
+                let id = get_default_id(&enumerator, eRender, eConsole)
+                    .ok_or("没有默认播放设备")?;
+                let mut test = OutputTest {
+                    id,
+                    name: String::new(),
+                    sync_communications: false,
+                    due: Instant::now(),
+                    retry: false,
+                };
+                test.check(&enumerator)?;
+                test.id = "missing-test-playback-endpoint".to_owned();
+                assert_eq!(test.check(&enumerator), Err("目标设备已断开或不可用"));
+                Ok::<_, &'static str>(())
+            })();
+            CoUninitialize();
+            assert_eq!(result, Ok(()));
         }
     }
 }
@@ -524,9 +654,14 @@ fn get_default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole
 pub struct AudioChanges {
     flags: u32,
     pub notice: Option<(AudioTab, String)>,
+    pub output_failure: Option<(String, &'static str)>,
 }
 
 impl AudioChanges {
+    pub fn only_output_test_finished(&self) -> bool {
+        self.flags == OUTPUT_TEST_FINISHED
+    }
+
     pub fn device_list_changed(&self) -> bool {
         self.flags & DEVICE_LIST_CHANGED != 0
     }
@@ -812,9 +947,11 @@ impl AudioManager {
         sync_communications: bool,
         show_notice: bool,
     ) {
+        let name = self.devices_for(tab).iter().find(|device| device.id == id)
+            .map_or_else(|| "所选播放设备".to_owned(), output_label);
         let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
             tab,
-            target: SwitchTarget::Device(id),
+            target: SwitchTarget::Device { id, name },
             sync_communications,
             show_notice,
         }));
@@ -885,16 +1022,16 @@ impl AudioManager {
         sync_communications: bool,
         show_notice: bool,
     ) {
-        let ids: Vec<String> = self
+        let devices: Vec<AudioDevice> = self
             .devices_for(tab)
             .iter()
             .filter(|d| !hidden_ids.contains(&d.id))
-            .map(|d| d.id.clone())
+            .cloned()
             .collect();
-        if !ids.is_empty() {
+        if !devices.is_empty() {
             let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
                 tab,
-                target: SwitchTarget::Next(ids),
+                target: SwitchTarget::Next(devices),
                 sync_communications,
                 show_notice,
             }));
