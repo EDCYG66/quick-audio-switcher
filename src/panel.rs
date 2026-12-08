@@ -1,11 +1,12 @@
+use crate::app_filter::{self, RunningApp};
 use crate::audio::{AudioDevice, AudioTab, DeviceDetails, DeviceKind, VolumeState};
 use crate::bluetooth::{
     BluetoothCandidate, BluetoothSnapshot, BtDeviceAction, BtDeviceCategory, BtPairingPrompt,
     BtRadioStatus,
 };
 use crate::config::{
-    is_autostart_enabled, AccentColorMode, AppConfig, BackgroundMaterial, HotkeyAction, HotkeySpec,
-    HotkeyTarget, PanelSize, PopupKind,
+    is_autostart_enabled, AccentColorMode, AppConfig, BackgroundMaterial, HotkeyAction,
+    HotkeySpec, HotkeyTarget, PanelSize, PopupKind,
 };
 use crate::display;
 use crate::mixer::{MixerRow, ICON_PX};
@@ -37,9 +38,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -70,11 +72,13 @@ const MIXER_HEADER_H: f32 = 36.0;
 const MIXER_ROW_H: f32 = 42.0;
 const MIXER_PADDING: f32 = 8.0;
 pub(crate) const MAX_MIXER_ROWS: usize = 4;
-const SETTINGS_BODY_H: f32 = 350.0;
 const GENERAL_SETTINGS_H: f32 = 342.0;
 const APPEARANCE_SETTINGS_H: f32 = 434.0;
 const ACRYLIC_TRANSPARENCY_ROW_H: f32 = 36.0;
-const HOTKEY_ROW_H: f32 = 44.0;
+const HOTKEY_ROW_H: f32 = 40.0;
+const APP_FILTER_VISIBLE_ROWS: usize = 4;
+const APP_FILTER_ROW_H: f32 = 40.0;
+const APP_FILTER_ROW_GAP: f32 = 4.0;
 const VOLUME_SETTINGS_H: f32 = 86.0;
 const FONT_SETTINGS_H: f32 = 44.0;
 const MATERIAL_ROW_Y: f32 = HEADER_H + 50.0;
@@ -156,7 +160,22 @@ pub enum HitTarget {
     OpenReleases,
     SettingHotkey(HotkeyAction),
     ToggleFullscreenHotkeys,
+    OpenAppFilterModal,
+    AppFilterClose,
+    AppFilterTab(AppFilterTab),
+    AppFilterRefreshRunning,
+    AppFilterRemove(usize),
+    AppFilterToggleRunning(String),
+    AppFilterPathInput,
+    AppFilterAddTyped,
+    AppFilterBrowseExe,
     SettingExitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFilterTab {
+    Rules,
+    Running,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +381,7 @@ pub struct PanelView {
     font_sub: IDWriteTextFormat,
     font_sub_center: IDWriteTextFormat,
     font_pct: IDWriteTextFormat,
+    font_notes: IDWriteTextFormat,
 
     pub active_tab: AudioTab,
     pub manage_hidden: bool,
@@ -383,6 +403,14 @@ pub struct PanelView {
     pub unregistered_hotkeys: Vec<HotkeyAction>,
     pub unregistered_device_hotkeys: HashSet<String>,
     pub hotkey_preview: Option<HotkeySpec>,
+    pub hotkeys_suspended_by_filter: bool,
+    pub app_filter_modal_open: bool,
+    pub app_filter_tab: AppFilterTab,
+    pub app_filter_scroll: usize,
+    pub app_filter_running: Vec<RunningApp>,
+    pub app_filter_path_input: String,
+    pub app_filter_input_focused: bool,
+    pub app_filter_status: Option<String>,
     pub scroll_offset: usize,
     pub selected_index: Option<usize>,
     pub hover_target: HitTarget,
@@ -495,6 +523,7 @@ impl PanelView {
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 false,
             )?;
+            let font_notes = make_notes_font(&dwrite, family, 11.0 * font_scale)?;
 
             Ok(Self {
                 hwnd,
@@ -519,6 +548,7 @@ impl PanelView {
                 font_sub,
                 font_sub_center,
                 font_pct,
+                font_notes,
                 active_tab: AudioTab::Playback,
                 manage_hidden: false,
                 show_add_device: false,
@@ -539,6 +569,14 @@ impl PanelView {
                 unregistered_hotkeys: Vec::new(),
                 unregistered_device_hotkeys: HashSet::new(),
                 hotkey_preview: None,
+                hotkeys_suspended_by_filter: false,
+                app_filter_modal_open: false,
+                app_filter_tab: AppFilterTab::Rules,
+                app_filter_scroll: 0,
+                app_filter_running: Vec::new(),
+                app_filter_path_input: String::new(),
+                app_filter_input_focused: false,
+                app_filter_status: None,
                 scroll_offset: 0,
                 selected_index: None,
                 hover_target: HitTarget::None,
@@ -598,9 +636,10 @@ impl PanelView {
             make_font(&self.dwrite, family, 11.5 * scale, regular, center, true)?,
             make_font(&self.dwrite, family, 12.0 * scale, regular, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?,
         ];
+        let notes = make_notes_font(&self.dwrite, family, 11.0 * scale)?;
         self.settings_label_widths = measure_settings_labels(&self.dwrite, &tab);
-        (self.font_tab, self.font_title, self.font_title_bold, self.font_sub, self.font_sub_center, self.font_pct)
-            = (tab, title, title_bold, sub, sub_center, pct);
+        (self.font_tab, self.font_title, self.font_title_bold, self.font_sub, self.font_sub_center, self.font_pct, self.font_notes)
+            = (tab, title, title_bold, sub, sub_center, pct, notes);
         Ok(())
     }
 
@@ -622,8 +661,21 @@ impl PanelView {
                         0.0
                     }
             }
-            SettingsPage::Hotkeys => SETTINGS_BODY_H + 64.0 + HOTKEY_ROW_H,
-            SettingsPage::Updates => 254.0,
+            SettingsPage::Hotkeys => {
+                10.0 + HotkeyAction::ALL.len() as f32 * HOTKEY_ROW_H
+                    + 64.0
+                    + 10.0
+                    + 46.0
+                    + 54.0
+            }
+            SettingsPage::Updates => {
+                254.0
+                    + if self.update_status.update_info().is_some_and(|u| !u.notes.is_empty()) {
+                        120.0
+                    } else {
+                        0.0
+                    }
+            }
             SettingsPage::About => 195.0,
         }
     }
@@ -642,6 +694,25 @@ impl PanelView {
     pub fn is_bt_pin_input_active(&self) -> bool {
         self.show_add_device
             && matches!(self.bt_state.pairing_prompt, Some(BtPairingPrompt::ProvidePin { .. }))
+    }
+
+    pub fn is_app_filter_input_active(&self) -> bool {
+        self.show_settings && self.app_filter_modal_open && self.app_filter_input_focused
+    }
+
+    pub fn scroll_app_filter(&mut self, down: bool, cfg: &AppConfig) -> bool {
+        let total = match self.app_filter_tab {
+            AppFilterTab::Rules => cfg.hotkey_blacklist.len(),
+            AppFilterTab::Running => self.app_filter_running.len(),
+        };
+        let max_off = total.saturating_sub(APP_FILTER_VISIBLE_ROWS);
+        let old = self.app_filter_scroll;
+        self.app_filter_scroll = if down {
+            (old + 1).min(max_off)
+        } else {
+            old.saturating_sub(1)
+        };
+        old != self.app_filter_scroll
     }
 
     pub fn is_bt_animating(&self) -> bool {
@@ -885,7 +956,7 @@ impl PanelView {
 
         // 6. Bluetooth scanning radar, progress comet, spinner & staggered row entrance
         let mut bt_changed = false;
-        let bt_continuous = self.show_add_device
+        let bt_continuous = (self.show_add_device
             && (self.bt_state.scanning
                 || self.bt_state.radio == BtRadioStatus::Checking
                 || matches!(
@@ -897,7 +968,8 @@ impl PanelView {
                         d.action,
                         BtDeviceAction::Pairing | BtDeviceAction::Connecting | BtDeviceAction::Disconnecting
                     )
-                }));
+                })))
+            || self.is_app_filter_input_active();
         if bt_continuous {
             self.anim.bt_phase = (self.anim.bt_phase + dt) % 1000.0;
             bt_changed = true;
@@ -1336,6 +1408,8 @@ impl PanelView {
                 self.draw_device_popup(&rt, cfg, &brushes);
             } else if self.show_add_device && self.bt_state.pairing_prompt.is_some() {
                 self.draw_bt_pairing_modal(&rt, &brushes);
+            } else if self.show_settings && self.app_filter_modal_open {
+                self.draw_app_filter_modal(&rt, cfg, &brushes);
             }
 
             if rt.EndDraw(None, None).is_err() {
@@ -3340,7 +3414,66 @@ impl PanelView {
             draw_text(rt, "退出全屏后，直接切到原来的音频路由", &self.font_sub,
                 D2D_RECT_F { left: 18.0, right: self.width_dip - 18.0, top: y + 39.0, bottom: y + 57.0 },
                 b_sub);
-            self.draw_settings_footer(rt, y + 64.0, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
+            y += 64.0;
+
+            unsafe {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: 14.0, y },
+                    D2D_POINT_2F { x: self.width_dip - 14.0, y },
+                    b_divider,
+                    1.0,
+                    None,
+                );
+                y += 10.0;
+
+                // Global scope excluding blacklist
+                let count = cfg.hotkey_blacklist.len();
+                let row_sub = if count == 0 {
+                    "全部程序生效 · 暂未添加黑名单".to_string()
+                } else {
+                    format!("已排除 {count} 个黑名单程序 · 前台时让出快捷键")
+                };
+                let btn = D2D_RECT_F {
+                    left: self.width_dip - 104.0,
+                    top: y + 6.0,
+                    right: self.width_dip - 14.0,
+                    bottom: y + 34.0,
+                };
+                draw_text(
+                    rt,
+                    "全部范围（排除黑名单）",
+                    &self.font_title,
+                    D2D_RECT_F { left: 18.0, top: y + 1.0, right: btn.left - 8.0, bottom: y + 21.0 },
+                    b_text,
+                );
+                draw_text(
+                    rt,
+                    &row_sub,
+                    &self.font_sub,
+                    D2D_RECT_F { left: 18.0, top: y + 21.0, right: btn.left - 8.0, bottom: y + 39.0 },
+                    b_sub,
+                );
+                self.hitboxes.push(HitBox { rect: btn, target: HitTarget::OpenAppFilterModal });
+                let br = D2D1_ROUNDED_RECT { rect: btn, radiusX: 5.0, radiusY: 5.0 };
+                let btn_fill = if self.hover_target == HitTarget::OpenAppFilterModal {
+                    b_hover
+                } else if count > 0 {
+                    b_active
+                } else {
+                    b_surface
+                };
+                rt.FillRoundedRectangle(&br, btn_fill);
+                rt.DrawRoundedRectangle(&br, b_border, 1.0, None);
+                draw_text(
+                    rt,
+                    "管理黑名单",
+                    &self.font_sub_center,
+                    btn,
+                    if count > 0 { b_selection_text } else { b_text },
+                );
+                y += 46.0;
+            }
+            self.draw_settings_footer(rt, y, b_surface, b_hover, b_border, b_divider, b_sub, b_accent, b_danger);
             return;
         }
 
@@ -4104,10 +4237,50 @@ impl PanelView {
         text(&format!("当前版本 {}", updater::VERSION), HEADER_H + 104.0, &self.font_sub, &b.sub);
         text(&self.update_status.text(), HEADER_H + 128.0, &self.font_title, &b.text);
 
+        let mut btn_y = HEADER_H + 159.0;
+        if let Some(update) = self.update_status.update_info().filter(|u| !u.notes.is_empty()) {
+            let card = D2D_RECT_F {
+                left: 14.0,
+                top: HEADER_H + 156.0,
+                right: self.width_dip - 14.0,
+                bottom: HEADER_H + 268.0,
+            };
+            unsafe {
+                let card_r = D2D1_ROUNDED_RECT { rect: card, radiusX: 7.0, radiusY: 7.0 };
+                rt.FillRoundedRectangle(&card_r, &b.surface);
+                rt.DrawRoundedRectangle(&card_r, &b.border, 1.0, None);
+            }
+            draw_text(
+                rt,
+                &format!("更新说明（{}）", update.tag),
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: card.left + 10.0,
+                    top: card.top + 5.0,
+                    right: card.right - 10.0,
+                    bottom: card.top + 22.0,
+                },
+                &b.accent,
+            );
+            draw_text(
+                rt,
+                &update.notes,
+                &self.font_notes,
+                D2D_RECT_F {
+                    left: card.left + 10.0,
+                    top: card.top + 23.0,
+                    right: card.right - 10.0,
+                    bottom: card.bottom - 7.0,
+                },
+                &b.sub,
+            );
+            btn_y = HEADER_H + 279.0;
+        }
+
         if self.update_status.install_package().is_some() {
-            self.draw_project_button(rt, b, HEADER_H + 159.0, "安装更新", "安装并重启", HitTarget::InstallUpdate);
+            self.draw_project_button(rt, b, btn_y, "安装更新", "安装并重启", HitTarget::InstallUpdate);
         } else if !self.update_status.busy() {
-            self.draw_project_button(rt, b, HEADER_H + 159.0, "手动检查", "检查更新", HitTarget::CheckForUpdates);
+            self.draw_project_button(rt, b, btn_y, "手动检查", "检查更新", HitTarget::CheckForUpdates);
         }
         let (label, button, target) = if self.update_status.install_package().is_some() {
             ("本机更新包", "打开下载目录", HitTarget::OpenUpdateFolder)
@@ -4116,7 +4289,7 @@ impl PanelView {
         } else {
             ("更新来源", "查看 Releases", HitTarget::OpenReleases)
         };
-        self.draw_project_button(rt, b, HEADER_H + 204.0, label, button, target);
+        self.draw_project_button(rt, b, btn_y + 45.0, label, button, target);
     }
 
     fn draw_project_button(&mut self, rt: &ID2D1RenderTarget, brushes: &PanelBrushes, y: f32, label: &str, button: &str, target: HitTarget) {
@@ -4922,6 +5095,456 @@ impl PanelView {
             draw_text(rt, "完成", &self.font_sub_center, right_btn, &b.text);
         }
     }
+
+    fn draw_app_filter_modal(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, b: &PanelBrushes) {
+        let panel_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: self.width_dip,
+            bottom: self.displayed_height_dip,
+        };
+        self.hitboxes.push(HitBox {
+            rect: panel_rect,
+            target: HitTarget::AppFilterClose,
+        });
+
+        let card_h = 376.0f32.min((self.displayed_height_dip - 16.0).max(310.0));
+        let card_top = ((self.displayed_height_dip - card_h) * 0.5).max(8.0);
+        let card = D2D_RECT_F {
+            left: 10.0,
+            top: card_top,
+            right: self.width_dip - 10.0,
+            bottom: card_top + card_h,
+        };
+        self.hitboxes.push(HitBox {
+            rect: card,
+            target: HitTarget::None,
+        });
+
+        unsafe {
+            let scrim_alpha = if self.theme.is_dark { 0.48 } else { 0.26 };
+            if let Ok(scrim) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, scrim_alpha), None) {
+                rt.FillRectangle(&panel_rect, &scrim);
+            }
+            for (expand, alpha) in [(3.0f32, 0.09f32), (1.5f32, 0.14f32)] {
+                if let Ok(shadow) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, alpha), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: card.left - expand,
+                                top: card.top - expand + 1.5,
+                                right: card.right + expand,
+                                bottom: card.bottom + expand + 2.0,
+                            },
+                            radiusX: 10.0 + expand * 0.5,
+                            radiusY: 10.0 + expand * 0.5,
+                        },
+                        &shadow,
+                    );
+                }
+            }
+            let card_r = D2D1_ROUNDED_RECT { rect: card, radiusX: 10.0, radiusY: 10.0 };
+            if let Ok(bg) = rt.CreateSolidColorBrush(&self.theme.popup_surface, None) {
+                rt.FillRoundedRectangle(&card_r, &bg);
+            } else {
+                rt.FillRoundedRectangle(&card_r, &b.surface);
+            }
+            rt.DrawRoundedRectangle(&card_r, &b.border, 1.0, None);
+
+            let pad = 12.0;
+            let title = "快捷键黑名单管理";
+            let subtitle = "全部范围生效，列表内程序在前台时让出快捷键";
+
+            // 1. Header
+            let close_rect = D2D_RECT_F {
+                left: card.right - pad - 24.0,
+                top: card.top + 11.0,
+                right: card.right - pad,
+                bottom: card.top + 35.0,
+            };
+            self.hitboxes.push(HitBox { rect: close_rect, target: HitTarget::AppFilterClose });
+            if self.hover_target == HitTarget::AppFilterClose {
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close_rect, radiusX: 5.0, radiusY: 5.0 }, &b.hover);
+            }
+            let cx = (close_rect.left + close_rect.right) * 0.5;
+            let cy = (close_rect.top + close_rect.bottom) * 0.5;
+            rt.DrawLine(D2D_POINT_2F { x: cx - 4.0, y: cy - 4.0 }, D2D_POINT_2F { x: cx + 4.0, y: cy + 4.0 }, &b.sub, 1.4, None);
+            rt.DrawLine(D2D_POINT_2F { x: cx + 4.0, y: cy - 4.0 }, D2D_POINT_2F { x: cx - 4.0, y: cy + 4.0 }, &b.sub, 1.4, None);
+
+            draw_text(
+                rt,
+                title,
+                &self.font_title_bold,
+                D2D_RECT_F { left: card.left + pad, top: card.top + 8.0, right: close_rect.left - 6.0, bottom: card.top + 27.0 },
+                &b.text,
+            );
+            draw_text(
+                rt,
+                subtitle,
+                &self.font_sub,
+                D2D_RECT_F { left: card.left + pad, top: card.top + 27.0, right: close_rect.left - 6.0, bottom: card.top + 43.0 },
+                &b.sub,
+            );
+
+            let mut y = card.top + 48.0;
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y },
+                D2D_POINT_2F { x: card.right - pad, y },
+                &b.divider,
+                1.0,
+                None,
+            );
+            y += 7.0;
+
+            // 2. Sub-tab switcher: 已添加 (N) | 运行中程序 (M) + Refresh button
+            let rules = &cfg.hotkey_blacklist;
+            let show_refresh = self.app_filter_tab == AppFilterTab::Running;
+            let refresh_w = if show_refresh { 46.0 } else { 0.0 };
+            let tab_bar = D2D_RECT_F {
+                left: card.left + pad,
+                top: y,
+                right: card.right - pad - if show_refresh { refresh_w + 6.0 } else { 0.0 },
+                bottom: y + 26.0,
+            };
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tab_bar, radiusX: 5.5, radiusY: 5.5 }, &b.surface);
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tab_bar, radiusX: 5.5, radiusY: 5.5 }, &b.border, 1.0, None);
+            let half_w = (tab_bar.right - tab_bar.left - 4.0) * 0.5;
+            let tab_defs = [
+                (AppFilterTab::Rules, format!("已添加 ({})", rules.len())),
+                (AppFilterTab::Running, format!("运行中 ({})", self.app_filter_running.len())),
+            ];
+            for (i, (tab, label)) in tab_defs.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: tab_bar.left + 2.0 + i as f32 * half_w,
+                    top: tab_bar.top + 2.0,
+                    right: tab_bar.left + 2.0 + (i + 1) as f32 * half_w,
+                    bottom: tab_bar.bottom - 2.0,
+                };
+                let target = HitTarget::AppFilterTab(*tab);
+                self.hitboxes.push(HitBox { rect: r, target: target.clone() });
+                let active = self.app_filter_tab == *tab;
+                if active {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 }, &b.active);
+                } else if self.hover_target == target {
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 4.0, radiusY: 4.0 }, &b.hover);
+                }
+                draw_text(
+                    rt,
+                    label,
+                    &self.font_sub_center,
+                    r,
+                    if active { &b.selection_text } else { &b.sub },
+                );
+            }
+            if show_refresh {
+                let rbtn = D2D_RECT_F {
+                    left: card.right - pad - refresh_w,
+                    top: y,
+                    right: card.right - pad,
+                    bottom: y + 26.0,
+                };
+                self.hitboxes.push(HitBox { rect: rbtn, target: HitTarget::AppFilterRefreshRunning });
+                let rr = D2D1_ROUNDED_RECT { rect: rbtn, radiusX: 5.0, radiusY: 5.0 };
+                rt.FillRoundedRectangle(
+                    &rr,
+                    if self.hover_target == HitTarget::AppFilterRefreshRunning { &b.hover } else { &b.surface },
+                );
+                rt.DrawRoundedRectangle(&rr, &b.border, 1.0, None);
+                draw_text(rt, "刷新", &self.font_sub_center, rbtn, &b.text);
+            }
+            y += 32.0;
+
+            // 3. Scrollable list area (4 rows)
+            let list_top = y;
+            let list_h = APP_FILTER_VISIBLE_ROWS as f32 * APP_FILTER_ROW_H
+                + (APP_FILTER_VISIBLE_ROWS - 1) as f32 * APP_FILTER_ROW_GAP;
+            let total = match self.app_filter_tab {
+                AppFilterTab::Rules => rules.len(),
+                AppFilterTab::Running => self.app_filter_running.len(),
+            };
+            let max_off = total.saturating_sub(APP_FILTER_VISIBLE_ROWS);
+            if self.app_filter_scroll > max_off {
+                self.app_filter_scroll = max_off;
+            }
+            let slice_end = (self.app_filter_scroll + APP_FILTER_VISIBLE_ROWS).min(total);
+
+            if total == 0 {
+                let (line1, line2) = match self.app_filter_tab {
+                    AppFilterTab::Rules => ("尚未添加任何应用", "可在「运行中」一键选择，或在下方浏览/输入路径"),
+                    AppFilterTab::Running => ("未检测到其他桌面窗口", "可点击下方「浏览」选择任意 .exe 程序"),
+                };
+                draw_text(
+                    rt,
+                    line1,
+                    &self.font_tab,
+                    D2D_RECT_F { left: card.left + pad, top: list_top + 48.0, right: card.right - pad, bottom: list_top + 70.0 },
+                    &b.sub,
+                );
+                draw_text(
+                    rt,
+                    line2,
+                    &self.font_sub_center,
+                    D2D_RECT_F { left: card.left + pad, top: list_top + 72.0, right: card.right - pad, bottom: list_top + 92.0 },
+                    &b.muted,
+                );
+            } else {
+                let mut ry = list_top;
+                let right_pad = if total > APP_FILTER_VISIBLE_ROWS { 16.0 } else { pad };
+                match self.app_filter_tab {
+                    AppFilterTab::Rules => {
+                        for idx in self.app_filter_scroll..slice_end {
+                            let rule = &rules[idx];
+                            let (name, detail) = app_filter::display_parts(rule);
+                            let row_rect = D2D_RECT_F {
+                                left: card.left + pad,
+                                top: ry,
+                                right: card.right - right_pad,
+                                bottom: ry + APP_FILTER_ROW_H,
+                            };
+                            let rr = D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 5.5, radiusY: 5.5 };
+                            rt.FillRoundedRectangle(&rr, &b.surface);
+                            rt.DrawRoundedRectangle(&rr, &b.divider, 0.8, None);
+
+                            let del_btn = D2D_RECT_F {
+                                left: row_rect.right - 50.0,
+                                top: ry + 8.0,
+                                right: row_rect.right - 6.0,
+                                bottom: ry + APP_FILTER_ROW_H - 8.0,
+                            };
+                            let target = HitTarget::AppFilterRemove(idx);
+                            let hov = self.hover_target == target;
+                            self.hitboxes.push(HitBox { rect: del_btn, target });
+                            let dr = D2D1_ROUNDED_RECT { rect: del_btn, radiusX: 4.5, radiusY: 4.5 };
+                            rt.FillRoundedRectangle(&dr, if hov { &b.hover } else { &b.surface });
+                            rt.DrawRoundedRectangle(&dr, &b.border, 1.0, None);
+                            draw_text(rt, "移除", &self.font_sub_center, del_btn, if hov { &b.danger } else { &b.sub });
+
+                            draw_text(
+                                rt,
+                                &name,
+                                &self.font_title,
+                                D2D_RECT_F { left: row_rect.left + 8.0, top: ry + 2.0, right: del_btn.left - 6.0, bottom: ry + 21.0 },
+                                &b.text,
+                            );
+                            draw_text(
+                                rt,
+                                &detail,
+                                &self.font_sub,
+                                D2D_RECT_F { left: row_rect.left + 8.0, top: ry + 20.0, right: del_btn.left - 6.0, bottom: ry + 37.0 },
+                                &b.sub,
+                            );
+                            ry += APP_FILTER_ROW_H + APP_FILTER_ROW_GAP;
+                        }
+                    }
+                    AppFilterTab::Running => {
+                        let running_slice: Vec<RunningApp> =
+                            self.app_filter_running[self.app_filter_scroll..slice_end].to_vec();
+                        for app in running_slice {
+                            let exists = rules.iter().any(|r| app_filter::matches_rule(r, &app.exe_path));
+                            let row_rect = D2D_RECT_F {
+                                left: card.left + pad,
+                                top: ry,
+                                right: card.right - right_pad,
+                                bottom: ry + APP_FILTER_ROW_H,
+                            };
+                            let rr = D2D1_ROUNDED_RECT { rect: row_rect, radiusX: 5.5, radiusY: 5.5 };
+                            rt.FillRoundedRectangle(&rr, if exists { &b.active } else { &b.surface });
+                            rt.DrawRoundedRectangle(&rr, if exists { &b.border } else { &b.divider }, 0.8, None);
+
+                            let act_btn = D2D_RECT_F {
+                                left: row_rect.right - 56.0,
+                                top: ry + 8.0,
+                                right: row_rect.right - 6.0,
+                                bottom: ry + APP_FILTER_ROW_H - 8.0,
+                            };
+                            let target = HitTarget::AppFilterToggleRunning(app.exe_path.clone());
+                            let hov = self.hover_target == target;
+                            self.hitboxes.push(HitBox { rect: act_btn, target });
+                            let ar = D2D1_ROUNDED_RECT { rect: act_btn, radiusX: 4.5, radiusY: 4.5 };
+                            rt.FillRoundedRectangle(
+                                &ar,
+                                if hov {
+                                    &b.hover
+                                } else if exists {
+                                    &b.surface
+                                } else {
+                                    &b.active
+                                },
+                            );
+                            rt.DrawRoundedRectangle(&ar, if hov { &b.accent } else { &b.border }, 1.0, None);
+                            draw_text(
+                                rt,
+                                if exists { "已添加" } else { "添加" },
+                                &self.font_sub_center,
+                                act_btn,
+                                if exists && hov { &b.danger } else { &b.selection_text },
+                            );
+
+                            let headline = format!("{} · {}", app.exe_name, app.title);
+                            draw_text(
+                                rt,
+                                &headline,
+                                &self.font_title,
+                                D2D_RECT_F { left: row_rect.left + 8.0, top: ry + 2.0, right: act_btn.left - 6.0, bottom: ry + 21.0 },
+                                &b.text,
+                            );
+                            draw_text(
+                                rt,
+                                &app.exe_path,
+                                &self.font_sub,
+                                D2D_RECT_F { left: row_rect.left + 8.0, top: ry + 20.0, right: act_btn.left - 6.0, bottom: ry + 37.0 },
+                                &b.sub,
+                            );
+                            ry += APP_FILTER_ROW_H + APP_FILTER_ROW_GAP;
+                        }
+                    }
+                }
+
+                if total > APP_FILTER_VISIBLE_ROWS {
+                    let ratio = APP_FILTER_VISIBLE_ROWS as f32 / total as f32;
+                    let thumb_h = (list_h * ratio).max(20.0);
+                    let frac = self.app_filter_scroll as f32 / (total - APP_FILTER_VISIBLE_ROWS) as f32;
+                    let thumb_y = list_top + frac * (list_h - thumb_h);
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: card.right - 9.0,
+                                top: thumb_y,
+                                right: card.right - 6.0,
+                                bottom: thumb_y + thumb_h,
+                            },
+                            radiusX: 1.5,
+                            radiusY: 1.5,
+                        },
+                        &b.muted,
+                    );
+                }
+            }
+
+            // 4. Custom path input + Browse .exe row
+            let path_top = list_top + list_h + 7.0;
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y: path_top },
+                D2D_POINT_2F { x: card.right - pad, y: path_top },
+                &b.divider,
+                1.0,
+                None,
+            );
+            draw_text(
+                rt,
+                "自定义路径或程序名（支持 Ctrl+V 粘贴）",
+                &self.font_sub,
+                D2D_RECT_F { left: card.left + pad, top: path_top + 4.0, right: card.right - pad, bottom: path_top + 20.0 },
+                &b.sub,
+            );
+            let input_y = path_top + 22.0;
+            let browse_btn = D2D_RECT_F {
+                left: card.right - pad - 50.0,
+                top: input_y,
+                right: card.right - pad,
+                bottom: input_y + 28.0,
+            };
+            let add_btn = D2D_RECT_F {
+                left: browse_btn.left - 50.0,
+                top: input_y,
+                right: browse_btn.left - 5.0,
+                bottom: input_y + 28.0,
+            };
+            let input_rect = D2D_RECT_F {
+                left: card.left + pad,
+                top: input_y,
+                right: add_btn.left - 5.0,
+                bottom: input_y + 28.0,
+            };
+            self.hitboxes.push(HitBox { rect: input_rect, target: HitTarget::AppFilterPathInput });
+            let ir = D2D1_ROUNDED_RECT { rect: input_rect, radiusX: 5.0, radiusY: 5.0 };
+            rt.FillRoundedRectangle(&ir, &b.surface);
+            rt.DrawRoundedRectangle(
+                &ir,
+                if self.app_filter_input_focused { &b.accent } else { &b.border },
+                if self.app_filter_input_focused { 1.4 } else { 1.0 },
+                None,
+            );
+            let caret_on = self.app_filter_input_focused && ((self.anim.bt_phase * 2.0) as u32 % 2 == 0);
+            let (in_text, in_brush) = if self.app_filter_path_input.is_empty() {
+                (
+                    if self.app_filter_input_focused {
+                        if caret_on { "| 输入路径或 exe 名…".to_string() } else { "  输入路径或 exe 名…".to_string() }
+                    } else {
+                        "点击输入或粘贴路径…".to_string()
+                    },
+                    &b.muted,
+                )
+            } else {
+                let tail = tail_preview(&self.app_filter_path_input, 28);
+                (if caret_on { format!("{tail}|") } else { tail }, &b.text)
+            };
+            draw_text(
+                rt,
+                &in_text,
+                &self.font_sub,
+                D2D_RECT_F { left: input_rect.left + 7.0, top: input_rect.top, right: input_rect.right - 5.0, bottom: input_rect.bottom },
+                in_brush,
+            );
+
+            let has_text = !self.app_filter_path_input.trim().is_empty();
+            if has_text {
+                self.hitboxes.push(HitBox { rect: add_btn, target: HitTarget::AppFilterAddTyped });
+            }
+            let adr = D2D1_ROUNDED_RECT { rect: add_btn, radiusX: 5.0, radiusY: 5.0 };
+            rt.FillRoundedRectangle(
+                &adr,
+                if !has_text {
+                    &b.surface
+                } else if self.hover_target == HitTarget::AppFilterAddTyped {
+                    &b.hover
+                } else {
+                    &b.active
+                },
+            );
+            rt.DrawRoundedRectangle(&adr, if has_text { &b.accent } else { &b.border }, 1.0, None);
+            draw_text(rt, "添加", &self.font_sub_center, add_btn, if has_text { &b.selection_text } else { &b.muted });
+
+            self.hitboxes.push(HitBox { rect: browse_btn, target: HitTarget::AppFilterBrowseExe });
+            let brr = D2D1_ROUNDED_RECT { rect: browse_btn, radiusX: 5.0, radiusY: 5.0 };
+            rt.FillRoundedRectangle(
+                &brr,
+                if self.hover_target == HitTarget::AppFilterBrowseExe { &b.hover } else { &b.surface },
+            );
+            rt.DrawRoundedRectangle(&brr, &b.border, 1.0, None);
+            draw_text(rt, "浏览…", &self.font_sub_center, browse_btn, &b.text);
+
+            // 5. Footer
+            let foot_bottom = card.bottom - 9.0;
+            let foot_top = foot_bottom - 26.0;
+            let done_btn = D2D_RECT_F {
+                left: card.right - pad - 56.0,
+                top: foot_top,
+                right: card.right - pad,
+                bottom: foot_bottom,
+            };
+            self.hitboxes.push(HitBox { rect: done_btn, target: HitTarget::AppFilterClose });
+            let dnr = D2D1_ROUNDED_RECT { rect: done_btn, radiusX: 5.0, radiusY: 5.0 };
+            rt.FillRoundedRectangle(
+                &dnr,
+                if self.hover_target == HitTarget::AppFilterClose { &b.hover } else { &b.surface },
+            );
+            rt.DrawRoundedRectangle(&dnr, &b.border, 1.0, None);
+            draw_text(rt, "完成", &self.font_sub_center, done_btn, &b.text);
+
+            let foot_hint = self
+                .app_filter_status
+                .as_deref()
+                .unwrap_or("支持完整路径或仅程序名（如 Code.exe）");
+            draw_text(
+                rt,
+                foot_hint,
+                &self.font_sub,
+                D2D_RECT_F { left: card.left + pad, top: foot_top, right: done_btn.left - 6.0, bottom: foot_bottom },
+                if self.app_filter_status.is_some() { &b.selection_text } else { &b.sub },
+            );
+        }
+    }
 }
 
 fn measure_text_width(dwrite: &IDWriteFactory, font: &IDWriteTextFormat, label: &str) -> f32 {
@@ -4992,6 +5615,36 @@ mod header_layout_tests {
             }
         }
         Ok(())
+    }
+}
+
+fn make_notes_font(
+    dwrite: &IDWriteFactory,
+    family: PCWSTR,
+    size: f32,
+) -> windows::core::Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            family,
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("zh-CN"),
+        )?;
+        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, &sign);
+        }
+        Ok(fmt)
     }
 }
 
@@ -5402,6 +6055,17 @@ pub(crate) fn draw_chevron(rt: &ID2D1RenderTarget, x: f32, y: f32, up: bool, bru
         for dx in [-4.5, 4.5] {
             rt.DrawLine(D2D_POINT_2F { x: x + dx, y: y - 2.0 * direction }, tip, brush, 1.4, None);
         }
+    }
+}
+
+fn tail_preview(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else {
+        let start = chars.len() - max_chars + 1;
+        let tail: String = chars[start..].iter().collect();
+        format!("…{tail}")
     }
 }
 

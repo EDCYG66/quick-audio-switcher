@@ -94,12 +94,19 @@ pub enum HotkeyAction {
     PreviousTrack = 105,
     NextTrack = 106,
     CycleCapture = 107,
+    PlayPause = 108,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 7] = [
-        Self::Cycle, Self::CycleCapture, Self::Panel, Self::VolumeUp, Self::VolumeDown,
-        Self::PreviousTrack, Self::NextTrack,
+    pub const ALL: [Self; 8] = [
+        Self::Cycle,
+        Self::CycleCapture,
+        Self::Panel,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::PlayPause,
+        Self::PreviousTrack,
+        Self::NextTrack,
     ];
 
     pub fn label(self) -> &'static str {
@@ -109,6 +116,7 @@ impl HotkeyAction {
             Self::Panel => "呼出面板",
             Self::VolumeUp => "提高系统音量",
             Self::VolumeDown => "降低系统音量",
+            Self::PlayPause => "播放 / 暂停",
             Self::PreviousTrack => "上一曲",
             Self::NextTrack => "下一曲",
         }
@@ -118,9 +126,14 @@ impl HotkeyAction {
         matches!(self, Self::VolumeUp | Self::VolumeDown)
     }
 
-    pub const AUDIO_SHORTCUTS: [Self; 6] = [
-        Self::Cycle, Self::CycleCapture, Self::VolumeUp, Self::VolumeDown,
-        Self::PreviousTrack, Self::NextTrack,
+    pub const AUDIO_SHORTCUTS: [Self; 7] = [
+        Self::Cycle,
+        Self::CycleCapture,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::PlayPause,
+        Self::PreviousTrack,
+        Self::NextTrack,
     ];
 }
 
@@ -305,8 +318,12 @@ pub struct AppConfig {
     pub panel_hotkey: HotkeySpec,
     pub volume_up_hotkey: HotkeySpec,
     pub volume_down_hotkey: HotkeySpec,
+    pub play_pause_hotkey: HotkeySpec,
     pub previous_track_hotkey: HotkeySpec,
     pub next_track_hotkey: HotkeySpec,
+    /// Apps excluded from global hotkey interception (global scope minus blacklist)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotkey_blacklist: Vec<String>,
     /// Per-device quick-switch global hotkeys (device endpoint ID -> HotkeySpec)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_hotkeys: BTreeMap<String, HotkeySpec>,
@@ -347,8 +364,10 @@ impl Default for AppConfig {
             },
             volume_up_hotkey: HotkeySpec::none(),
             volume_down_hotkey: HotkeySpec::none(),
+            play_pause_hotkey: HotkeySpec::none(),
             previous_track_hotkey: HotkeySpec::none(),
             next_track_hotkey: HotkeySpec::none(),
+            hotkey_blacklist: Vec::new(),
             device_hotkeys: BTreeMap::new(),
             hidden_devices: HashSet::new(),
         }
@@ -391,6 +410,7 @@ impl AppConfig {
             HotkeyAction::Panel => self.panel_hotkey,
             HotkeyAction::VolumeUp => self.volume_up_hotkey,
             HotkeyAction::VolumeDown => self.volume_down_hotkey,
+            HotkeyAction::PlayPause => self.play_pause_hotkey,
             HotkeyAction::PreviousTrack => self.previous_track_hotkey,
             HotkeyAction::NextTrack => self.next_track_hotkey,
         }
@@ -403,6 +423,7 @@ impl AppConfig {
             HotkeyAction::Panel => &mut self.panel_hotkey,
             HotkeyAction::VolumeUp => &mut self.volume_up_hotkey,
             HotkeyAction::VolumeDown => &mut self.volume_down_hotkey,
+            HotkeyAction::PlayPause => &mut self.play_pause_hotkey,
             HotkeyAction::PreviousTrack => &mut self.previous_track_hotkey,
             HotkeyAction::NextTrack => &mut self.next_track_hotkey,
         };
@@ -624,5 +645,7 @@ mod tests {
         assert_eq!(legacy.custom_accent_rgb, 0x0078D4);
         assert!(legacy.tint_window_with_accent);
         assert_eq!(legacy.acrylic_transparency, 45);
+        assert!(legacy.hotkey_blacklist.is_empty());
+        assert!(!legacy.play_pause_hotkey.is_valid());
     }
 }

@@ -142,6 +142,7 @@ fn run_helper(args: Vec<OsString>) -> InstallResult<()> {
     }
     let update = Update {
         tag: tag.to_str().ok_or("更新版本无效")?.into(),
+        notes: String::new(),
         size: size.to_str().and_then(|size| size.parse().ok()).ok_or("更新包大小无效")?,
         sha256: digest.to_str().ok_or("校验值无效")?.into(),
     };

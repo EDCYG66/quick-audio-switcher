@@ -99,6 +99,7 @@ mod tests {
         config.volume_up_hotkey = HotkeySpec { modifiers: 6, vk: 0x26 };
         config.volume_down_hotkey = HotkeySpec { modifiers: 6, vk: 0x28 };
         config.cycle_capture_hotkey = HotkeySpec { modifiers: 3, vk: 0x4d };
+        config.play_pause_hotkey = HotkeySpec { modifiers: 6, vk: 0x50 };
         config.previous_track_hotkey = HotkeySpec { modifiers: 6, vk: 0x25 };
         config.next_track_hotkey = HotkeySpec { modifiers: 6, vk: 0x27 };
         config.set_device_hotkey("dev-1", HotkeySpec { modifiers: 3, vk: 0x31 });
@@ -113,6 +114,7 @@ mod tests {
         assert_eq!(keys.match_key(&config, 0x28, true, 6), Some(HotkeyTarget::Action(HotkeyAction::VolumeDown)));
         for (key, modifiers, action) in [
             (0x4d, 3, HotkeyAction::CycleCapture),
+            (0x50, 6, HotkeyAction::PlayPause),
             (0x25, 6, HotkeyAction::PreviousTrack),
             (0x27, 6, HotkeyAction::NextTrack),
         ] {

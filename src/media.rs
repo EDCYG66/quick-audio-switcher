@@ -10,48 +10,52 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 #[derive(Clone, Copy)]
-pub enum TrackDirection {
+pub enum MediaCommand {
     Previous,
     Next,
+    PlayPause,
 }
 
 #[derive(Default)]
-pub struct MediaController(Option<mpsc::Sender<TrackDirection>>);
+pub struct MediaController(Option<mpsc::Sender<MediaCommand>>);
 
 impl MediaController {
-    pub fn skip(&mut self, direction: TrackDirection) {
+    pub fn send(&mut self, command: MediaCommand) {
         if let Some(sender) = &self.0 {
-            if sender.send(direction).is_ok() {
+            if sender.send(command).is_ok() {
                 return;
             }
         }
         let (sender, receiver) = mpsc::channel();
-        if std::thread::Builder::new().name("media-controls".into())
-            .spawn(move || run_worker(receiver)).is_ok()
+        if std::thread::Builder::new()
+            .name("media-controls".into())
+            .spawn(move || run_worker(receiver))
+            .is_ok()
         {
-            let _ = sender.send(direction);
+            let _ = sender.send(command);
             self.0 = Some(sender);
         }
     }
 }
 
-fn run_worker(commands: mpsc::Receiver<TrackDirection>) {
+fn run_worker(commands: mpsc::Receiver<MediaCommand>) {
     let com_ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     {
         let mut manager = None;
-        for direction in commands {
+        for command in commands {
             if com_ready && manager.is_none() {
                 manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                    .and_then(|operation| operation.get()).ok();
+                    .and_then(|operation| operation.get())
+                    .ok();
             }
             if let Some(manager) = &manager {
-                if let Ok(has_sessions) = skip_playing_session(manager, direction) {
+                if let Ok(has_sessions) = dispatch_session_command(manager, command) {
                     if has_sessions {
                         continue;
                     }
                 }
             }
-            send_legacy_media_command(direction);
+            send_legacy_media_command(command);
         }
     }
     if com_ready {
@@ -59,33 +63,85 @@ fn run_worker(commands: mpsc::Receiver<TrackDirection>) {
     }
 }
 
-fn skip_playing_session(
+fn dispatch_session_command(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
-    direction: TrackDirection,
+    command: MediaCommand,
 ) -> windows::core::Result<bool> {
     let current = manager.GetCurrentSession().ok();
-    if let Some(session) = &current {
-        if status(session) == Some(PlaybackStatus::Playing) {
-            skip(session, direction);
-            return Ok(true);
+    let sessions = manager.GetSessions()?;
+    let session_count = sessions.Size()?;
+
+    match command {
+        MediaCommand::Previous | MediaCommand::Next => {
+            if let Some(session) = &current {
+                if status(session) == Some(PlaybackStatus::Playing) {
+                    apply_to_session(session, command);
+                    return Ok(true);
+                }
+            }
+            for index in 0..session_count {
+                let Ok(session) = sessions.GetAt(index) else { continue };
+                if status(&session) == Some(PlaybackStatus::Playing) {
+                    apply_to_session(&session, command);
+                    return Ok(true);
+                }
+            }
+            if let Some(session) = &current {
+                if status(session) == Some(PlaybackStatus::Changing) {
+                    apply_to_session(session, command);
+                }
+            }
+        }
+        MediaCommand::PlayPause => {
+            // If anything is currently playing, pause all active sessions so pressing once reliably pauses.
+            let mut paused_any = false;
+            if let Some(session) = &current {
+                if matches!(status(session), Some(PlaybackStatus::Playing | PlaybackStatus::Changing)) {
+                    let _ = session.TryPauseAsync().and_then(|op| op.get());
+                    paused_any = true;
+                }
+            }
+            for index in 0..session_count {
+                let Ok(session) = sessions.GetAt(index) else { continue };
+                if matches!(status(&session), Some(PlaybackStatus::Playing | PlaybackStatus::Changing)) {
+                    let _ = session.TryPauseAsync().and_then(|op| op.get());
+                    paused_any = true;
+                }
+            }
+            if paused_any {
+                return Ok(true);
+            }
+            // Otherwise resume the current or first resumable session (fallback to toggle if state is unknown).
+            if let Some(session) = &current {
+                if matches!(
+                    status(session),
+                    Some(PlaybackStatus::Paused | PlaybackStatus::Stopped | PlaybackStatus::Opened)
+                ) {
+                    if !matches!(session.TryPlayAsync().and_then(|op| op.get()), Ok(true)) {
+                        let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+                    }
+                    return Ok(true);
+                }
+            }
+            for index in 0..session_count {
+                let Ok(session) = sessions.GetAt(index) else { continue };
+                if matches!(
+                    status(&session),
+                    Some(PlaybackStatus::Paused | PlaybackStatus::Stopped | PlaybackStatus::Opened)
+                ) {
+                    if !matches!(session.TryPlayAsync().and_then(|op| op.get()), Ok(true)) {
+                        let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+                    }
+                    return Ok(true);
+                }
+            }
+            if let Some(session) = &current {
+                let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+                return Ok(true);
+            }
         }
     }
 
-    let sessions = manager.GetSessions()?;
-    let session_count = sessions.Size()?;
-    for index in 0..session_count {
-        let Ok(session) = sessions.GetAt(index) else { continue };
-        if status(&session) == Some(PlaybackStatus::Playing) {
-            skip(&session, direction);
-            return Ok(true);
-        }
-    }
-    if let Some(session) = &current {
-        if status(session) == Some(PlaybackStatus::Changing) {
-            skip(session, direction);
-        }
-    }
-    // Existing but paused media sessions should stay paused and on the same track.
     Ok(current.is_some() || session_count != 0)
 }
 
@@ -93,24 +149,32 @@ fn status(session: &GlobalSystemMediaTransportControlsSession) -> Option<Playbac
     session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).ok()
 }
 
-fn skip(session: &GlobalSystemMediaTransportControlsSession, direction: TrackDirection) {
-    let command = match direction {
-        TrackDirection::Previous => session.TrySkipPreviousAsync(),
-        TrackDirection::Next => session.TrySkipNextAsync(),
+fn apply_to_session(session: &GlobalSystemMediaTransportControlsSession, command: MediaCommand) {
+    let op = match command {
+        MediaCommand::Previous => session.TrySkipPreviousAsync(),
+        MediaCommand::Next => session.TrySkipNextAsync(),
+        MediaCommand::PlayPause => session.TryTogglePlayPauseAsync(),
     };
-    let _ = command.and_then(|operation| operation.get());
+    let _ = op.and_then(|operation| operation.get());
 }
 
-fn send_legacy_media_command(direction: TrackDirection) {
-    // Standard WM_APPCOMMAND values for the hardware media keys.
-    let command = match direction {
-        TrackDirection::Next => 11,
-        TrackDirection::Previous => 12,
+fn send_legacy_media_command(command: MediaCommand) {
+    // Standard WM_APPCOMMAND values for hardware media keys:
+    // 11 = NEXTTRACK, 12 = PREVIOUSTRACK, 14 = MEDIA_PLAY_PAUSE.
+    let app_cmd = match command {
+        MediaCommand::Next => 11,
+        MediaCommand::Previous => 12,
+        MediaCommand::PlayPause => 14,
     };
     unsafe {
         let foreground = GetForegroundWindow();
         if !foreground.0.is_null() {
-            let _ = PostMessageW(foreground, WM_APPCOMMAND, WPARAM(foreground.0 as usize), LPARAM(command << 16));
+            let _ = PostMessageW(
+                foreground,
+                WM_APPCOMMAND,
+                WPARAM(foreground.0 as usize),
+                LPARAM(app_cmd << 16),
+            );
         }
     }
 }

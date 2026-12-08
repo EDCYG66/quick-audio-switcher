@@ -30,6 +30,7 @@ type UpdateResult<T> = Result<T, &'static str>;
 #[derive(Clone)]
 pub struct Update {
     pub tag: String,
+    pub notes: String,
     pub(crate) size: usize,
     pub(crate) sha256: String,
 }
@@ -77,6 +78,17 @@ impl Status {
     pub fn install_package(&self) -> Option<(&Update, &Path)> {
         match self {
             Self::Downloaded(update, path) | Self::InstallFailed(update, path, _) => Some((update, path)),
+            _ => None,
+        }
+    }
+
+    pub fn update_info(&self) -> Option<&Update> {
+        match self {
+            Self::Available(update)
+            | Self::Downloading(update)
+            | Self::Downloaded(update, _)
+            | Self::DownloadFailed(update, _)
+            | Self::InstallFailed(update, _, _) => Some(update),
             _ => None,
         }
     }
@@ -178,9 +190,15 @@ impl Updater {
     }
 }
 
-pub fn confirm_install(hwnd: HWND, tag: &str) -> Option<bool> {
+pub fn confirm_install(hwnd: HWND, update: &Update) -> Option<bool> {
+    let notes_section = if update.notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n更新说明：\n{}", update.notes)
+    };
     let message = HSTRING::from(format!(
-        "QuickAudioSwitcher {tag} 已下载并通过校验。\n\n是否现在安装并重启？可以选择「取消」，稍后在设置里安装。"
+        "QuickAudioSwitcher {} 已下载并通过 SHA-256 校验。{notes_section}\n\n是否现在安装并重启？点击「取消」可稍后在「设置 → 更新」中安装。",
+        update.tag
     ));
     match unsafe {
         MessageBoxW(hwnd, &message, w!("QuickAudioSwitcher 更新"),
@@ -192,9 +210,86 @@ pub fn confirm_install(hwnd: HWND, tag: &str) -> Option<bool> {
     }
 }
 
+pub fn format_release_notes(raw: &str) -> String {
+    const MAX_LINES: usize = 12;
+    const MAX_CHARS: usize = 600;
+    let mut lines = Vec::new();
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+    let mut in_code_fence = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() || trimmed.starts_with("<!--") {
+            continue;
+        }
+        if trimmed.chars().all(|c| c == '-' || c == '=' || c == '*' || c == '_') && trimmed.len() >= 3 {
+            continue;
+        }
+        // Stop before checksum / download verification footer blocks.
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("sha256") || lower.contains("sha-256") || lower.contains("校验") {
+            if trimmed.starts_with('#') || trimmed.starts_with("校验") || lower.starts_with("sha") {
+                break;
+            }
+        }
+
+        let cleaned = clean_markdown_line(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let line_chars = cleaned.chars().count();
+        if lines.len() >= MAX_LINES || (total_chars + line_chars > MAX_CHARS && !lines.is_empty()) {
+            truncated = true;
+            break;
+        }
+        total_chars += line_chars + 1;
+        lines.push(cleaned);
+    }
+
+    if truncated {
+        lines.push("…（更多详情请查看 Releases）".to_string());
+    }
+    lines.join("\n")
+}
+
+fn clean_markdown_line(line: &str) -> String {
+    let mut s = line.trim();
+    let is_bullet = if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+        s = rest.trim_start();
+        true
+    } else {
+        false
+    };
+    while let Some(rest) = s.strip_prefix('#') {
+        s = rest;
+    }
+    s = s.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    // Strip simple inline markdown formatting (**bold**, `code`) without mangling text.
+    let mut plain = s.replace("**", "").replace("__", "").replace('`', "");
+    plain = plain.trim().to_string();
+    if plain.is_empty() {
+        return String::new();
+    }
+    if is_bullet {
+        format!("• {plain}")
+    } else {
+        plain
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    body: String,
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
@@ -230,7 +325,8 @@ fn select_update(release: Release, current: &str) -> UpdateResult<Option<Update>
     let sha256 = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("下载包缺少有效的 SHA-256")?.to_ascii_lowercase();
-    Ok(Some(Update { tag: release.tag_name, size: asset.size, sha256 }))
+    let notes = format_release_notes(&release.body);
+    Ok(Some(Update { tag: release.tag_name, notes, size: asset.size, sha256 }))
 }
 
 fn latest_release() -> UpdateResult<Release> {
@@ -360,10 +456,11 @@ mod tests {
 
     #[test]
     fn selects_only_newer_stable_releases_with_verified_asset_metadata() {
-        let sample = serde_json::json!({"tag_name":"v1.10.0", "draft":false,"prerelease":false,
+        let sample = serde_json::json!({"tag_name":"v1.10.0", "body":"## 更新内容\n- **播放 / 暂停**：合并快捷键\n- `黑名单` 自动让出快捷键\n\n### SHA-256\nabcdef", "draft":false,"prerelease":false,
             "assets":[{"name":X64_ASSET,"size":3,"digest":format!("sha256:{}",sha256(b"abc").unwrap())}]});
         let parse = || serde_json::from_value(sample.clone()).unwrap();
         let update = select_update(parse(), "1.9.9").unwrap().unwrap();
+        assert_eq!(update.notes, "更新内容\n• 播放 / 暂停：合并快捷键\n• 黑名单 自动让出快捷键");
         assert!(valid_asset(&update, b"abc"));
         assert!(!valid_asset(&update, b"abd"));
         assert!(select_update(parse(), "1.10.0").unwrap().is_none());

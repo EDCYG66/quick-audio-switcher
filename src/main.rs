@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod app_filter;
 mod audio;
 mod bluetooth;
 mod config;
@@ -28,10 +29,10 @@ use config::{
 use frame_clock::{FrameClock, WM_APP_FRAME};
 use instance::{Instance, WM_APP_SHOW_PANEL};
 use mixer::SessionMixer;
-use media::{MediaController, TrackDirection};
+use media::{MediaCommand, MediaController};
 use panel::{
-    apply_window_layout, ColorSliderKind, HitTarget, PanelView, SettingsPage, WindowLayout,
-    MAX_FONT_PERCENT, MIN_FONT_PERCENT, MIN_PANEL_HEIGHT_DIP, MIN_PANEL_WIDTH_DIP,
+    apply_window_layout, AppFilterTab, ColorSliderKind, HitTarget, PanelView, SettingsPage,
+    WindowLayout, MAX_FONT_PERCENT, MIN_FONT_PERCENT, MIN_PANEL_HEIGHT_DIP, MIN_PANEL_WIDTH_DIP,
 };
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -138,6 +139,8 @@ struct UiActions {
     preview_volume: bool,
     destroy_window: bool,
     open_taskbar_settings: bool,
+    browse_exe_filter: bool,
+    confirm_update: Option<updater::Update>,
     open_location: Option<HSTRING>,
     osd: Option<(osd::Notice, ThemeSpec, BackgroundMaterial)>,
     dismiss_volume_osd: bool,
@@ -273,6 +276,41 @@ fn run_actions(hwnd: HWND, actions: UiActions) {
         if actions.open_taskbar_settings {
             let _ = ShellExecuteW(hwnd, w!("open"), w!("ms-settings:taskbar"), None, None, SW_SHOW);
         }
+        if actions.browse_exe_filter {
+            with_app(|app| app.confirming_update = true);
+            let picked = app_filter::browse_exe_dialog(hwnd);
+            let follow_up = with_app(|app| {
+                app.confirming_update = false;
+                if let Some(path) = picked {
+                    app.add_filter_rule(&path);
+                }
+                UiActions {
+                    focus_panel: true,
+                    repaint_now: true,
+                    ..Default::default()
+                }
+            });
+            activate_panel(hwnd);
+            if let Some(a) = follow_up {
+                run_actions(hwnd, a);
+            }
+        }
+        if let Some(update) = actions.confirm_update {
+            with_app(|app| app.confirming_update = true);
+            let answer = updater::confirm_install(hwnd, &update);
+            let installing = with_app(|app| {
+                app.confirming_update = false;
+                if answer == Some(true) {
+                    app.updater.install(hwnd, &mut app.panel.update_status)
+                } else {
+                    false
+                }
+            });
+            activate_panel(hwnd);
+            if installing == Some(true) && panel_is_open(hwnd) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
         if let Some(location) = actions.open_location {
             let _ = ShellExecuteW(None, w!("open"), &location, None, None, SW_SHOW);
         }
@@ -400,9 +438,9 @@ unsafe fn run_app() -> windows::core::Result<()> {
     if with_app(|app| app.config.auto_check_updates) == Some(true) {
         let _ = SetTimer(hwnd, UPDATE_TIMER, 1500, None);
     }
-    if with_app(|app| app.config.fullscreen_hotkeys) == Some(true) {
+    if with_app(|app| app.needs_foreground_monitor()) == Some(true) {
         let _ = SetTimer(hwnd, FULLSCREEN_HOTKEY_TIMER, FULLSCREEN_CHECK_MS, None);
-        with_app(AppState::update_fullscreen_hotkeys);
+        with_app(AppState::poll_foreground_hotkeys);
     }
     install::report_started();
 
@@ -583,22 +621,98 @@ impl AppState {
         register_hotkeys(self.hwnd, &self.config, &mut self.panel, &mut self.device_hotkey_ids, None);
     }
 
+    fn needs_foreground_monitor(&self) -> bool {
+        self.config.fullscreen_hotkeys || !self.config.hotkey_blacklist.is_empty()
+    }
+
+    fn sync_foreground_monitor_timer(&self) -> bool {
+        unsafe {
+            if self.needs_foreground_monitor() {
+                SetTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER, FULLSCREEN_CHECK_MS, None) != 0
+            } else {
+                let _ = KillTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER);
+                true
+            }
+        }
+    }
+
     fn toggle_fullscreen_hotkeys(&mut self) {
         let enabled = !self.config.fullscreen_hotkeys;
-        if enabled && unsafe { SetTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER, FULLSCREEN_CHECK_MS, None) } == 0 {
+        self.config.fullscreen_hotkeys = enabled;
+        if !self.sync_foreground_monitor_timer() {
+            self.config.fullscreen_hotkeys = !enabled;
             self.panel.hotkey_error = Some("无法启动全屏检测");
             return;
         }
-        if !enabled {
-            unsafe { let _ = KillTimer(self.hwnd, FULLSCREEN_HOTKEY_TIMER); }
-        }
-        self.config.fullscreen_hotkeys = enabled;
         self.config.save();
-        self.update_fullscreen_hotkeys();
+        self.poll_foreground_hotkeys();
+    }
+
+    fn poll_foreground_hotkeys(&mut self) -> bool {
+        if self.panel.recording_hotkey.is_some() {
+            return false;
+        }
+        let allowed = app_filter::foreground_process_allowed(&self.config);
+        if !allowed {
+            if !self.panel.hotkeys_suspended_by_filter {
+                self.panel.hotkeys_suspended_by_filter = true;
+                if self.panel.fullscreen_hotkeys_active {
+                    let _ = raw_hotkeys::register(self.hwnd, false);
+                    self.panel.fullscreen_hotkeys_active = false;
+                }
+                unregister_hotkeys(self.hwnd, &mut self.device_hotkey_ids);
+                self.raw_hotkeys = raw_hotkeys::RawHotkeys::default();
+            }
+            return false;
+        }
+        if self.panel.hotkeys_suspended_by_filter {
+            self.panel.hotkeys_suspended_by_filter = false;
+            register_hotkeys(
+                self.hwnd,
+                &self.config,
+                &mut self.panel,
+                &mut self.device_hotkey_ids,
+                None,
+            );
+        }
+        self.update_fullscreen_hotkeys()
+    }
+
+    fn add_filter_rule(&mut self, raw: &str) {
+        let Some(norm) = app_filter::normalize_rule(raw) else {
+            return;
+        };
+        let key = app_filter::rule_key(&norm);
+        if self.config.hotkey_blacklist.iter().any(|existing| app_filter::rule_key(existing) == key) {
+            let (name, _) = app_filter::display_parts(&norm);
+            self.panel.app_filter_status = Some(format!("{name} 已在黑名单中"));
+            return;
+        }
+        let (name, _) = app_filter::display_parts(&norm);
+        self.config.hotkey_blacklist.push(norm);
+        self.config.save();
+        self.panel.app_filter_status = Some(format!("已加入黑名单：{name}"));
+        let _ = self.sync_foreground_monitor_timer();
+        self.poll_foreground_hotkeys();
+    }
+
+    fn toggle_running_filter_rule(&mut self, exe_path: &str) {
+        let before = self.config.hotkey_blacklist.len();
+        self.config.hotkey_blacklist.retain(|rule| !app_filter::matches_rule(rule, exe_path));
+        let (name, _) = app_filter::display_parts(exe_path);
+        if self.config.hotkey_blacklist.len() != before {
+            self.panel.app_filter_status = Some(format!("已移出黑名单：{name}"));
+        } else {
+            self.config.hotkey_blacklist.push(exe_path.to_string());
+            self.panel.app_filter_status = Some(format!("已加入黑名单：{name}"));
+        }
+        self.config.save();
+        let _ = self.sync_foreground_monitor_timer();
+        self.poll_foreground_hotkeys();
     }
 
     fn update_fullscreen_hotkeys(&mut self) -> bool {
-        if self.panel.recording_hotkey.is_some() {
+        if self.panel.recording_hotkey.is_some() || self.panel.hotkeys_suspended_by_filter {
             return false;
         }
         let active = self.config.fullscreen_hotkeys && display::foreground_is_fullscreen();
@@ -638,7 +752,9 @@ impl AppState {
     }
 
     fn dispatch_device_hotkey(&mut self, device_id: &str) -> UiActions {
-        if self.panel.recording_hotkey.is_some() {
+        if self.panel.recording_hotkey.is_some()
+            || !app_filter::foreground_process_allowed(&self.config)
+        {
             return UiActions::default();
         }
         let tab = self.audio.tab_for_device(device_id).or_else(|| {
@@ -663,7 +779,9 @@ impl AppState {
     }
 
     fn dispatch_hotkey(&mut self, action: HotkeyAction) -> UiActions {
-        if self.panel.recording_hotkey.is_some() {
+        if self.panel.recording_hotkey.is_some()
+            || !app_filter::foreground_process_allowed(&self.config)
+        {
             return UiActions::default();
         }
         match action {
@@ -672,8 +790,9 @@ impl AppState {
             HotkeyAction::Panel => return self.prepare_toggle_panel(),
             HotkeyAction::VolumeUp => return self.adjust_volume_hotkey(VOLUME_HOTKEY_STEP),
             HotkeyAction::VolumeDown => return self.adjust_volume_hotkey(-VOLUME_HOTKEY_STEP),
-            HotkeyAction::PreviousTrack => self.media.skip(TrackDirection::Previous),
-            HotkeyAction::NextTrack => self.media.skip(TrackDirection::Next),
+            HotkeyAction::PlayPause => self.media.send(MediaCommand::PlayPause),
+            HotkeyAction::PreviousTrack => self.media.send(MediaCommand::Previous),
+            HotkeyAction::NextTrack => self.media.send(MediaCommand::Next),
         }
         UiActions::default()
     }
@@ -845,6 +964,8 @@ impl AppState {
         self.audio.refresh();
         self.panel.show_settings = false;
         self.panel.show_add_device = false;
+        self.panel.app_filter_modal_open = false;
+        self.panel.app_filter_input_focused = false;
         self.bluetooth.stop_scan();
         self.panel.device_popup = None;
         self.panel.supports_tray_pin = tray_pin::supports_icon_promotion();
@@ -876,6 +997,8 @@ impl AppState {
         self.cancel_hotkey_recording();
         self.panel.device_popup = None;
         self.panel.show_add_device = false;
+        self.panel.app_filter_modal_open = false;
+        self.panel.app_filter_input_focused = false;
         self.bluetooth.stop_scan();
         self.panel.material_menu_open = false;
         self.audio.stop_mic_monitor();
@@ -1441,6 +1564,8 @@ impl AppState {
                 actions.open_taskbar_settings = true;
             }
             HitTarget::SettingsPage(page) => {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
                 self.panel.set_settings_page(page);
                 actions.resize = Some((self.compute_panel_layout(), false));
                 actions.start_anim = true;
@@ -1473,7 +1598,9 @@ impl AppState {
                 actions.repaint_now = self.updater.download(self.hwnd, &mut self.panel.update_status);
             }
             HitTarget::InstallUpdate => {
-                actions.repaint_now = self.updater.install(self.hwnd, &mut self.panel.update_status);
+                if let Some((update, _)) = self.panel.update_status.install_package() {
+                    actions.confirm_update = Some(update.clone());
+                }
             }
             HitTarget::FontSize(increase) => {
                 let old = self.config.font_percent.clamp(MIN_FONT_PERCENT, MAX_FONT_PERCENT);
@@ -1500,11 +1627,82 @@ impl AppState {
                 self.toggle_fullscreen_hotkeys();
                 actions.repaint_now = true;
             }
+            HitTarget::OpenAppFilterModal => {
+                self.panel.app_filter_modal_open = true;
+                self.panel.app_filter_tab = AppFilterTab::Rules;
+                self.panel.app_filter_scroll = 0;
+                self.panel.app_filter_running = app_filter::running_apps();
+                self.panel.app_filter_path_input.clear();
+                self.panel.app_filter_input_focused = false;
+                self.panel.app_filter_status = None;
+                self.panel.hover_target = HitTarget::None;
+                actions.focus_panel = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterClose => {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
+                self.panel.hover_target = HitTarget::None;
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterTab(tab) => {
+                self.panel.app_filter_tab = tab;
+                self.panel.app_filter_scroll = 0;
+                self.panel.app_filter_input_focused = false;
+                if tab == AppFilterTab::Running {
+                    self.panel.app_filter_running = app_filter::running_apps();
+                }
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterRefreshRunning => {
+                self.panel.app_filter_running = app_filter::running_apps();
+                self.panel.app_filter_scroll = 0;
+                self.panel.app_filter_status = Some(format!("已扫描 {} 个运行中程序", self.panel.app_filter_running.len()));
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterRemove(idx) => {
+                self.panel.app_filter_input_focused = false;
+                if idx < self.config.hotkey_blacklist.len() {
+                    let removed = self.config.hotkey_blacklist.remove(idx);
+                    let (name, _) = app_filter::display_parts(&removed);
+                    self.config.save();
+                    self.panel.app_filter_status = Some(format!("已移出黑名单：{name}"));
+                    let _ = self.sync_foreground_monitor_timer();
+                    self.poll_foreground_hotkeys();
+                }
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterToggleRunning(path) => {
+                self.panel.app_filter_input_focused = false;
+                self.toggle_running_filter_rule(&path);
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterPathInput => {
+                self.panel.app_filter_input_focused = true;
+                actions.focus_panel = true;
+                actions.start_anim = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterAddTyped => {
+                let text = std::mem::take(&mut self.panel.app_filter_path_input);
+                self.add_filter_rule(&text);
+                actions.focus_panel = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::AppFilterBrowseExe => {
+                self.panel.app_filter_input_focused = false;
+                actions.browse_exe_filter = true;
+            }
             HitTarget::SettingExitApp => {
                 actions.stop_anim = true;
                 actions.destroy_window = true;
             }
-            HitTarget::None | HitTarget::MixerArea => {}
+            HitTarget::None | HitTarget::MixerArea => {
+                if self.panel.app_filter_input_focused {
+                    self.panel.app_filter_input_focused = false;
+                    actions.repaint_now = true;
+                }
+            }
         }
         actions
     }
@@ -1545,7 +1743,33 @@ impl AppState {
 
         if self.panel.device_popup.is_some() {
             if self.panel.show_add_device && self.panel.bt_state.pairing_prompt.is_some() {
+            if self.panel.show_settings && self.panel.app_filter_modal_open {
             if vk == VK_ESCAPE.0 as u32 {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
+                actions.repaint_now = true;
+                return actions;
+            }
+            if self.panel.app_filter_input_focused {
+                if vk == VK_RETURN.0 as u32 {
+                    let text = std::mem::take(&mut self.panel.app_filter_path_input);
+                    self.add_filter_rule(&text);
+                    actions.repaint_now = true;
+                    return actions;
+                }
+                if vk == VK_BACK.0 as u32 {
+                    self.panel.app_filter_path_input.pop();
+                    actions.repaint_now = true;
+                    return actions;
+                }
+            }
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                actions.repaint_now = self.panel.scroll_app_filter(vk == VK_DOWN.0 as u32, &self.config);
+            }
+            return actions;
+        }
+
+        if vk == VK_ESCAPE.0 as u32 {
                 return self.cancel_bt_pairing();
             }
             if vk == VK_RETURN.0 as u32 {
@@ -1554,6 +1778,32 @@ impl AppState {
             if vk == VK_BACK.0 as u32 && self.panel.is_bt_pin_input_active() {
                 self.panel.bt_pin_input.pop();
                 actions.repaint_now = true;
+            }
+            return actions;
+        }
+
+        if self.panel.show_settings && self.panel.app_filter_modal_open {
+            if vk == VK_ESCAPE.0 as u32 {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
+                actions.repaint_now = true;
+                return actions;
+            }
+            if self.panel.app_filter_input_focused {
+                if vk == VK_RETURN.0 as u32 {
+                    let text = std::mem::take(&mut self.panel.app_filter_path_input);
+                    self.add_filter_rule(&text);
+                    actions.repaint_now = true;
+                    return actions;
+                }
+                if vk == VK_BACK.0 as u32 {
+                    self.panel.app_filter_path_input.pop();
+                    actions.repaint_now = true;
+                    return actions;
+                }
+            }
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                actions.repaint_now = self.panel.scroll_app_filter(vk == VK_DOWN.0 as u32, &self.config);
             }
             return actions;
         }
@@ -1565,7 +1815,33 @@ impl AppState {
         }
 
         if self.panel.show_add_device && self.panel.bt_state.pairing_prompt.is_some() {
+            if self.panel.show_settings && self.panel.app_filter_modal_open {
             if vk == VK_ESCAPE.0 as u32 {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
+                actions.repaint_now = true;
+                return actions;
+            }
+            if self.panel.app_filter_input_focused {
+                if vk == VK_RETURN.0 as u32 {
+                    let text = std::mem::take(&mut self.panel.app_filter_path_input);
+                    self.add_filter_rule(&text);
+                    actions.repaint_now = true;
+                    return actions;
+                }
+                if vk == VK_BACK.0 as u32 {
+                    self.panel.app_filter_path_input.pop();
+                    actions.repaint_now = true;
+                    return actions;
+                }
+            }
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                actions.repaint_now = self.panel.scroll_app_filter(vk == VK_DOWN.0 as u32, &self.config);
+            }
+            return actions;
+        }
+
+        if vk == VK_ESCAPE.0 as u32 {
                 return self.cancel_bt_pairing();
             }
             if vk == VK_RETURN.0 as u32 {
@@ -1574,6 +1850,32 @@ impl AppState {
             if vk == VK_BACK.0 as u32 && self.panel.is_bt_pin_input_active() {
                 self.panel.bt_pin_input.pop();
                 actions.repaint_now = true;
+            }
+            return actions;
+        }
+
+        if self.panel.show_settings && self.panel.app_filter_modal_open {
+            if vk == VK_ESCAPE.0 as u32 {
+                self.panel.app_filter_modal_open = false;
+                self.panel.app_filter_input_focused = false;
+                actions.repaint_now = true;
+                return actions;
+            }
+            if self.panel.app_filter_input_focused {
+                if vk == VK_RETURN.0 as u32 {
+                    let text = std::mem::take(&mut self.panel.app_filter_path_input);
+                    self.add_filter_rule(&text);
+                    actions.repaint_now = true;
+                    return actions;
+                }
+                if vk == VK_BACK.0 as u32 {
+                    self.panel.app_filter_path_input.pop();
+                    actions.repaint_now = true;
+                    return actions;
+                }
+            }
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                actions.repaint_now = self.panel.scroll_app_filter(vk == VK_DOWN.0 as u32, &self.config);
             }
             return actions;
         }
@@ -1803,7 +2105,7 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == FULLSCREEN_HOTKEY_TIMER => {
-            if with_app(AppState::update_fullscreen_hotkeys) == Some(true) && panel_is_open(hwnd) {
+            if with_app(AppState::poll_foreground_hotkeys) == Some(true) && panel_is_open(hwnd) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1824,35 +2126,47 @@ unsafe extern "system" fn panel_wnd_proc(
                 if !app.updater.finish(hwnd, &mut app.panel.update_status, app.config.auto_download_updates) {
                     return None;
                 }
+                let resize_layout = if panel_is_open(hwnd)
+                    && app.panel.show_settings
+                    && app.panel.settings_page == SettingsPage::Updates
+                {
+                    Some(app.compute_panel_layout())
+                } else {
+                    None
+                };
                 match &app.panel.update_status {
-                    updater::Status::InstallReady => Some((true, None)),
+                    updater::Status::InstallReady => Some((true, None, resize_layout)),
                     updater::Status::Downloaded(update, _)
                         if !app.confirming_update && app.config.deferred_update_tag.as_deref() != Some(&update.tag) =>
                     {
                         app.confirming_update = true;
-                        Some((false, Some(update.tag.clone())))
+                        Some((false, Some(update.clone()), resize_layout))
                     }
-                    _ => Some((false, None)),
+                    _ => Some((false, None, resize_layout)),
                 }
             }).flatten();
-            let Some((install_ready, prompt_tag)) = result else { return LRESULT(0); };
+            let Some((install_ready, prompt_update, resize_layout)) = result else { return LRESULT(0); };
             if install_ready {
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
+            if let Some(layout) = resize_layout {
+                apply_window_layout(hwnd, layout, false);
+                with_app(|app| app.panel.sync_rt_size(layout));
+            }
             if panel_is_open(hwnd) { let _ = InvalidateRect(hwnd, None, false); }
-            if let Some(tag) = prompt_tag {
+            if let Some(update) = prompt_update {
                 // The modal dialog dispatches window messages, so no APP borrow may span this call.
-                let answer = updater::confirm_install(hwnd, &tag);
+                let answer = updater::confirm_install(hwnd, &update);
                 let installing = with_app(|app| {
                     app.confirming_update = false;
-                    if !matches!(&app.panel.update_status, updater::Status::Downloaded(update, _) if update.tag == tag) {
+                    if !matches!(&app.panel.update_status, updater::Status::Downloaded(cur, _) if cur.tag == update.tag) {
                         return false;
                     }
                     match answer {
                         Some(true) => app.updater.install(hwnd, &mut app.panel.update_status),
                         Some(false) => {
-                            app.config.deferred_update_tag = Some(tag);
+                            app.config.deferred_update_tag = Some(update.tag);
                             app.config.save();
                             false
                         }
@@ -2359,6 +2673,12 @@ unsafe extern "system" fn panel_wnd_proc(
                     };
                 }
                 if app.panel.show_settings {
+                    if app.panel.app_filter_modal_open {
+                        return UiActions {
+                            repaint_now: app.panel.scroll_app_filter(delta < 0, &app.config),
+                            ..Default::default()
+                        };
+                    }
                     if app.panel.hover_target == HitTarget::AcrylicTransparencySlider {
                         let cur = app.config.acrylic_transparency.min(100) as i32;
                         let next = (cur + if delta > 0 { 5 } else { -5 }).clamp(0, 100) as u32;
@@ -2418,18 +2738,44 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if ch.is_ascii_alphanumeric() {
-                    if let Some(a) = with_app(|app| {
-                        if app.panel.is_bt_pin_input_active() && app.panel.bt_pin_input.len() < 16 {
+                if let Some(a) = with_app(|app| {
+                    if app.panel.is_bt_pin_input_active() {
+                        if ch.is_ascii_alphanumeric() && app.panel.bt_pin_input.len() < 16 {
                             app.panel.bt_pin_input.push(ch);
-                            Some(UiActions { repaint_now: true, ..Default::default() })
-                        } else {
-                            None
+                            return Some(UiActions { repaint_now: true, ..Default::default() });
                         }
-                    }).flatten() {
-                        run_actions(hwnd, a);
-                        return LRESULT(0);
+                    } else if app.panel.is_app_filter_input_active() {
+                        if wparam.0 == 0x16 {
+                            // Ctrl+V paste path or process name from clipboard
+                            if let Some(clip) = app_filter::read_clipboard_text() {
+                                let clean: String = clip
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .collect();
+                                for c in clean.chars() {
+                                    if app.panel.app_filter_path_input.chars().count() >= 260 {
+                                        break;
+                                    }
+                                    app.panel.app_filter_path_input.push(c);
+                                }
+                                return Some(UiActions { repaint_now: true, ..Default::default() });
+                            }
+                        } else if !ch.is_control()
+                            && app.panel.app_filter_path_input.chars().count() < 260
+                        {
+                            app.panel.app_filter_path_input.push(ch);
+                            return Some(UiActions { repaint_now: true, ..Default::default() });
+                        }
                     }
+                    None
+                })
+                .flatten()
+                {
+                    run_actions(hwnd, a);
+                    return LRESULT(0);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
