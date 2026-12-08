@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod bluetooth;
 mod config;
 mod display;
 mod frame_clock;
@@ -19,6 +20,7 @@ mod volume_preview;
 mod wallpaper;
 
 use audio::{AudioDevice, AudioManager, AudioTab, WM_APP_AUDIO_CHANGED};
+use bluetooth::{BluetoothManager, BtPairingPrompt, BtRadioStatus, PairingReply, WM_APP_BT_CHANGED};
 use config::{
     is_autostart_enabled, set_autostart_enabled, AccentColorMode, AppConfig, BackgroundMaterial,
     HotkeyAction, HotkeySpec, HotkeyTarget, PopupKind, ThemeMode, VolumeOsdPosition,
@@ -62,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_SETFOREGROUND, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
     WM_DWMCOMPOSITIONCHANGED, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONUP,
@@ -92,6 +94,7 @@ const DEVICE_HOTKEY_ID_BASE: i32 = 1000;
 struct AppState {
     hwnd: HWND,
     audio: AudioManager,
+    bluetooth: BluetoothManager,
     raw_hotkeys: raw_hotkeys::RawHotkeys,
     device_hotkey_ids: Vec<(i32, String)>,
     config: AppConfig,
@@ -361,6 +364,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
 
     let config = AppConfig::load();
     let audio = AudioManager::new(hwnd)?;
+    let bluetooth = BluetoothManager::new(hwnd);
     let mut panel = PanelView::new(hwnd, &config)?;
     let _theme_watcher = theme::ThemeWatcher::new(hwnd).ok();
     let tooltip = format_tooltip(&audio);
@@ -373,6 +377,7 @@ unsafe fn run_app() -> windows::core::Result<()> {
         *cell.borrow_mut() = Some(AppState {
             hwnd,
             audio,
+            bluetooth,
             raw_hotkeys: raw_hotkeys::RawHotkeys::default(),
             device_hotkey_ids,
             config,
@@ -839,6 +844,8 @@ impl AppState {
         self.collapse_mixer();
         self.audio.refresh();
         self.panel.show_settings = false;
+        self.panel.show_add_device = false;
+        self.bluetooth.stop_scan();
         self.panel.device_popup = None;
         self.panel.supports_tray_pin = tray_pin::supports_icon_promotion();
         self.panel.material_menu_open = false;
@@ -868,6 +875,8 @@ impl AppState {
         self.collapse_mixer();
         self.cancel_hotkey_recording();
         self.panel.device_popup = None;
+        self.panel.show_add_device = false;
+        self.bluetooth.stop_scan();
         self.panel.material_menu_open = false;
         self.audio.stop_mic_monitor();
         self.panel.release_gpu();
@@ -1027,8 +1036,56 @@ impl AppState {
         }
     }
 
+    fn handle_bt_change(&mut self, visible: bool) -> UiActions {
+        let snap = self.bluetooth.take_snapshot();
+        if snap.audio_refresh_needed {
+            self.audio.refresh();
+            self.refresh_tray();
+        }
+        let has_prompt = snap.pairing_prompt.is_some();
+        self.panel.update_bt_state(snap);
+        if visible && self.panel.show_add_device {
+            UiActions {
+                focus_panel: has_prompt,
+                start_anim: self.panel.is_bt_animating(),
+                repaint: true,
+                ..Default::default()
+            }
+        } else {
+            UiActions::default()
+        }
+    }
+
+    fn submit_bt_pairing(&mut self) -> UiActions {
+        match &self.panel.bt_state.pairing_prompt {
+            Some(BtPairingPrompt::ConfirmPinMatch { .. }) => {
+                self.bluetooth.respond_pairing(PairingReply::Confirm);
+                self.panel.bt_state.pairing_prompt = None;
+                UiActions { start_anim: true, repaint_now: true, ..Default::default() }
+            }
+            Some(BtPairingPrompt::ProvidePin { .. }) => {
+                let pin = self.panel.bt_pin_input.trim().to_string();
+                if pin.is_empty() {
+                    return UiActions::default();
+                }
+                self.panel.bt_pin_input.clear();
+                self.bluetooth.respond_pairing(PairingReply::Pin(pin));
+                self.panel.bt_state.pairing_prompt = None;
+                UiActions { start_anim: true, repaint_now: true, ..Default::default() }
+            }
+            _ => UiActions::default(),
+        }
+    }
+
+    fn cancel_bt_pairing(&mut self) -> UiActions {
+        self.panel.bt_pin_input.clear();
+        self.bluetooth.respond_pairing(PairingReply::Cancel);
+        self.panel.bt_state.pairing_prompt = None;
+        UiActions { start_anim: self.panel.is_bt_animating(), repaint_now: true, ..Default::default() }
+    }
+
     fn handle_right_click(&mut self, x_dip: f32, y_dip: f32) -> UiActions {
-        if self.panel.show_settings {
+        if self.panel.show_settings || self.panel.show_add_device {
             return UiActions::default();
         }
         let hit = self.panel.hit_test(x_dip, y_dip);
@@ -1057,9 +1114,9 @@ impl AppState {
             }
         }
         let changes_page = match hit {
-            HitTarget::TabPlayback => self.panel.active_tab != AudioTab::Playback,
-            HitTarget::TabCapture => self.panel.active_tab != AudioTab::Capture,
-            HitTarget::BtnHome | HitTarget::BtnManageHidden | HitTarget::BtnSettings => true,
+            HitTarget::TabPlayback => self.panel.active_tab != AudioTab::Playback || self.panel.show_add_device,
+            HitTarget::TabCapture => self.panel.active_tab != AudioTab::Capture || self.panel.show_add_device,
+            HitTarget::BtnHome | HitTarget::BtnAddDevice | HitTarget::BtnManageHidden | HitTarget::BtnSettings => true,
             HitTarget::SettingsPage(page) => self.panel.settings_page != page,
             HitTarget::ToggleMixer => true,
             _ => false,
@@ -1074,6 +1131,10 @@ impl AppState {
         match hit {
             HitTarget::TabPlayback | HitTarget::BtnHome => {
                 self.panel.show_settings = false;
+                if self.panel.show_add_device {
+                    self.panel.show_add_device = false;
+                    self.bluetooth.stop_scan();
+                }
                 if hit == HitTarget::BtnHome {
                     self.panel.manage_hidden = false;
                     self.panel.hover_target = HitTarget::None;
@@ -1090,6 +1151,10 @@ impl AppState {
             HitTarget::TabCapture => {
                 self.collapse_mixer();
                 self.panel.show_settings = false;
+                if self.panel.show_add_device {
+                    self.panel.show_add_device = false;
+                    self.bluetooth.stop_scan();
+                }
                 self.panel.active_tab = AudioTab::Capture;
                 self.panel.scroll_offset = 0;
                 self.panel.selected_index = None;
@@ -1099,8 +1164,92 @@ impl AppState {
                 actions.start_anim = true;
                 actions.repaint = true;
             }
+            HitTarget::BtnAddDevice => {
+                self.collapse_mixer();
+                self.panel.show_settings = false;
+                self.panel.manage_hidden = false;
+                self.panel.device_popup = None;
+                self.panel.show_add_device = !self.panel.show_add_device;
+                self.panel.bt_scroll_offset = 0;
+                self.panel.hover_target = HitTarget::None;
+                if self.panel.show_add_device {
+                    self.panel.bt_state.radio = BtRadioStatus::Checking;
+                    self.panel.bt_state.scanning = true;
+                    self.panel.bt_state.status_message = None;
+                    self.panel.bt_state.error_message = None;
+                    self.bluetooth.start_scan();
+                } else {
+                    self.bluetooth.stop_scan();
+                    self.panel.reset_active_row_anim();
+                }
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtRescan => {
+                if self.panel.bt_state.scanning {
+                    self.bluetooth.stop_scan();
+                    self.panel.bt_state.scanning = false;
+                    actions.repaint = true;
+                } else {
+                    self.panel.bt_state.scanning = true;
+                    self.panel.bt_state.status_message = None;
+                    self.panel.bt_state.error_message = None;
+                    self.bluetooth.start_scan();
+                    actions.start_anim = true;
+                    actions.repaint = true;
+                }
+            }
+            HitTarget::BtEnableRadio => {
+                self.panel.bt_state.radio = BtRadioStatus::Checking;
+                self.panel.bt_state.error_message = None;
+                self.bluetooth.enable_radio();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtToggleAudioFilter => {
+                self.panel.bt_audio_only = !self.panel.bt_audio_only;
+                self.panel.bt_scroll_offset = 0;
+                actions.repaint_now = true;
+            }
+            HitTarget::BtOpenSettings => {
+                actions = self.prepare_hide_panel();
+                actions.open_location = Some(HSTRING::from("ms-settings:bluetooth"));
+            }
+            HitTarget::BtPair(id) => {
+                self.bluetooth.pair_and_connect(id);
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtConnect(id) => {
+                self.bluetooth.connect(id);
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtDisconnect(id) => {
+                self.bluetooth.disconnect(id);
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::BtPairingConfirm => return self.submit_bt_pairing(),
+            HitTarget::BtPairingCancel => return self.cancel_bt_pairing(),
+            HitTarget::BtPairingPresetPin(pin) => {
+                self.panel.bt_pin_input = pin.to_string();
+                actions.focus_panel = true;
+                actions.repaint_now = true;
+            }
+            HitTarget::BtPairingClearPin => {
+                self.panel.bt_pin_input.clear();
+                actions.focus_panel = true;
+                actions.repaint_now = true;
+            }
             HitTarget::BtnManageHidden => {
                 self.panel.show_settings = false;
+                if self.panel.show_add_device {
+                    self.panel.show_add_device = false;
+                    self.bluetooth.stop_scan();
+                }
                 self.panel.manage_hidden = !self.panel.manage_hidden;
                 self.panel.scroll_offset = 0;
                 self.panel.reset_active_row_anim();
@@ -1111,6 +1260,10 @@ impl AppState {
             }
             HitTarget::BtnSettings => {
                 self.collapse_mixer();
+                if self.panel.show_add_device {
+                    self.panel.show_add_device = false;
+                    self.bluetooth.stop_scan();
+                }
                 self.panel.show_settings = !self.panel.show_settings;
                 self.panel.set_settings_page(SettingsPage::General);
                 self.sync_mic_monitor(true);
@@ -1391,8 +1544,36 @@ impl AppState {
         let mut actions = UiActions::default();
 
         if self.panel.device_popup.is_some() {
+            if self.panel.show_add_device && self.panel.bt_state.pairing_prompt.is_some() {
             if vk == VK_ESCAPE.0 as u32 {
+                return self.cancel_bt_pairing();
+            }
+            if vk == VK_RETURN.0 as u32 {
+                return self.submit_bt_pairing();
+            }
+            if vk == VK_BACK.0 as u32 && self.panel.is_bt_pin_input_active() {
+                self.panel.bt_pin_input.pop();
+                actions.repaint_now = true;
+            }
+            return actions;
+        }
+
+        if vk == VK_ESCAPE.0 as u32 {
                 return self.close_device_popup();
+            }
+            return actions;
+        }
+
+        if self.panel.show_add_device && self.panel.bt_state.pairing_prompt.is_some() {
+            if vk == VK_ESCAPE.0 as u32 {
+                return self.cancel_bt_pairing();
+            }
+            if vk == VK_RETURN.0 as u32 {
+                return self.submit_bt_pairing();
+            }
+            if vk == VK_BACK.0 as u32 && self.panel.is_bt_pin_input_active() {
+                self.panel.bt_pin_input.pop();
+                actions.repaint_now = true;
             }
             return actions;
         }
@@ -1401,6 +1582,17 @@ impl AppState {
             if self.panel.material_menu_open {
                 self.panel.material_menu_open = false;
                 actions.repaint = true;
+                return actions;
+            }
+            if self.panel.show_add_device {
+                self.begin_page_transition();
+                self.panel.show_add_device = false;
+                self.bluetooth.stop_scan();
+                self.panel.reset_active_row_anim();
+                self.sync_mic_monitor(true);
+                actions.resize = Some((self.compute_panel_layout(), false));
+                actions.start_anim = true;
+                actions.repaint_now = true;
                 return actions;
             }
             if self.panel.show_settings {
@@ -1414,6 +1606,13 @@ impl AppState {
             } else {
                 return self.prepare_hide_panel();
             }
+        }
+
+        if self.panel.show_add_device {
+            if vk == VK_UP.0 as u32 || vk == VK_DOWN.0 as u32 {
+                actions.repaint_now = self.panel.scroll_bt(vk == VK_DOWN.0 as u32);
+            }
+            return actions;
         }
 
         if self.panel.show_settings {
@@ -1922,6 +2121,13 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_BT_CHANGED => {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if let Some(a) = with_app(|app| app.handle_bt_change(visible)) {
+                run_actions(hwnd, a);
+            }
+            LRESULT(0)
+        }
         WM_APP_SHOW_PANEL => {
             if panel_is_open(hwnd) {
                 activate_panel(hwnd);
@@ -2143,6 +2349,15 @@ unsafe extern "system" fn panel_wnd_proc(
                 if app.panel.drag_volume.is_some() || app.mixer_drag.is_some() || app.panel.drag_color.is_some() || app.panel.drag_acrylic || app.panel.device_popup.is_some() || delta == 0 {
                     return UiActions::default();
                 }
+                if app.panel.show_add_device {
+                    if app.panel.bt_state.pairing_prompt.is_some() {
+                        return UiActions::default();
+                    }
+                    return UiActions {
+                        repaint_now: app.panel.scroll_bt(delta < 0),
+                        ..Default::default()
+                    };
+                }
                 if app.panel.show_settings {
                     if app.panel.hover_target == HitTarget::AcrylicTransparencySlider {
                         let cur = app.config.acrylic_transparency.min(100) as i32;
@@ -2200,6 +2415,24 @@ unsafe extern "system" fn panel_wnd_proc(
                 run_actions(hwnd, a);
             }
             LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if ch.is_ascii_alphanumeric() {
+                    if let Some(a) = with_app(|app| {
+                        if app.panel.is_bt_pin_input_active() && app.panel.bt_pin_input.len() < 16 {
+                            app.panel.bt_pin_input.push(ch);
+                            Some(UiActions { repaint_now: true, ..Default::default() })
+                        } else {
+                            None
+                        }
+                    }).flatten() {
+                        run_actions(hwnd, a);
+                        return LRESULT(0);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wparam.0 as u32;

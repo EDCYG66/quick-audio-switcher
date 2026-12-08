@@ -1,6 +1,6 @@
 [package]
 name = "quick-audio-switcher"
-version = "1.2.8"
+version = "1.2.9"
 edition = "2021"
 build = "build.rs"
 description = "Ultra-lightweight Win11-style audio playback and capture device quick switcher"
@@ -21,10 +21,17 @@ windows-core = "0.58"
 version = "0.58"
 features = [
     "implement",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Bluetooth_Rfcomm",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Media_Control",
     "UI_ViewManagement",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -42,6 +49,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
