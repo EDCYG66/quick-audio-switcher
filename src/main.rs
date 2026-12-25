@@ -1033,6 +1033,8 @@ impl AppState {
         self.audio.cycle_next_device(
             tab,
             &self.config.hidden_devices,
+            &self.config.cycle_excluded_devices,
+            self.config.skip_unavailable_in_cycle,
             self.config.sync_communications,
             self.config.show_osd,
         );
@@ -1415,6 +1417,10 @@ impl AppState {
                 self.clear_device_hotkey(&id);
                 actions.repaint_now = true;
             }
+            HitTarget::DevicePopupToggleCycle(id) => {
+                self.config.toggle_cycle_excluded(&id);
+                actions.repaint_now = true;
+            }
             HitTarget::DevicePopupSwitch(id) => {
                 let tab = self.panel.device_popup.as_ref().map_or(self.panel.active_tab, |d| d.tab);
                 self.audio.set_default_device(tab, id, self.config.sync_communications);
@@ -1521,6 +1527,12 @@ impl AppState {
             }
             HitTarget::SettingSyncComm => {
                 self.config.sync_communications = !self.config.sync_communications;
+                self.config.save();
+                actions.start_anim = true;
+                actions.repaint = true;
+            }
+            HitTarget::SettingSkipUnavailable => {
+                self.config.skip_unavailable_in_cycle = !self.config.skip_unavailable_in_cycle;
                 self.config.save();
                 actions.start_anim = true;
                 actions.repaint = true;

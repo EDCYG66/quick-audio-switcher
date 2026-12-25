@@ -8,11 +8,11 @@ use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_SERVICE_NOT_RUNNING,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    WAVEFORMATEXTENSIBLE,
+    IAudioClient, IConnector, IDeviceTopology, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, IPart, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -407,7 +407,7 @@ impl Drop for MicMonitor {
 
 enum SwitchTarget {
     Device { id: String, name: String },
-    Next(Vec<AudioDevice>),
+    Next { devices: Vec<AudioDevice>, skip_unavailable: bool },
 }
 
 struct DeviceSwitch {
@@ -526,11 +526,18 @@ fn run_audio_worker(
                 let tab = request.tab;
                 let (id, name) = match request.target {
                     SwitchTarget::Device { id, name } => (id, name),
-                    SwitchTarget::Next(devices) => {
+                    SwitchTarget::Next { devices, skip_unavailable } => {
                         let current = get_default_id(enumerator, tab.flow(), eConsole);
-                        let next = devices.iter().position(|device| Some(&device.id) == current.as_ref())
-                            .map_or(0, |index| index + 1);
-                        let Some(device) = devices.get(next).or_else(|| devices.first()) else { continue };
+                        let current_idx = devices.iter().position(|device| Some(&device.id) == current.as_ref());
+                        let chosen = if skip_unavailable {
+                            pick_next_cycle_index(devices.len(), current_idx, |idx| {
+                                is_endpoint_ready(enumerator, &devices[idx].id)
+                            })
+                        } else {
+                            pick_next_cycle_index(devices.len(), current_idx, |_| true)
+                        };
+                        let Some(idx) = chosen else { continue };
+                        let device = &devices[idx];
                         (device.id.clone(), output_label(device))
                     }
                 };
@@ -607,9 +614,151 @@ fn output_label(device: &AudioDevice) -> String {
     if device.subtitle.trim().is_empty() { device.name.clone() } else { device.subtitle.clone() }
 }
 
+fn pick_next_cycle_index(
+    len: usize,
+    current_idx: Option<usize>,
+    mut is_ready: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let start = current_idx.map_or(0, |idx| (idx + 1) % len);
+    for offset in 0..len {
+        let candidate = (start + offset) % len;
+        if current_idx == Some(candidate) {
+            // Wrapped all the way back to the currently active device without finding another ready target.
+            return None;
+        }
+        if is_ready(candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_endpoint_ready(enumerator: &IMMDeviceEnumerator, id: &str) -> bool {
+    unsafe {
+        let Ok(device) = enumerator.GetDevice(&windows::core::HSTRING::from(id)) else {
+            return false;
+        };
+        if device.GetState().ok() != Some(DEVICE_STATE_ACTIVE) {
+            return false;
+        }
+        if endpoint_jack_connected(&device) == Some(false) {
+            return false;
+        }
+        let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(format) = client.GetMixFormat() else {
+            return false;
+        };
+        if format.is_null() {
+            return false;
+        }
+        let opened = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_NOPERSIST,
+            0,
+            0,
+            format,
+            None,
+        );
+        CoTaskMemFree(Some(format.cast()));
+        opened.is_ok()
+    }
+}
+
+/// Inspects the Core Audio device topology for jack presence (`IKsJackDescription`).
+/// Returns `Some(false)` only when the endpoint explicitly reports jacks and none are connected.
+fn endpoint_jack_connected(device: &IMMDevice) -> Option<bool> {
+    const IID_KS_JACK_DESCRIPTION: GUID = GUID::from_u128(0x4509f757_2d46_4637_8e62_ce7db944f57b);
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct KsJackDescription {
+        channel_mapping: u32,
+        color: u32,
+        connection_type: i32,
+        geo_location: i32,
+        gen_location: i32,
+        port_connection: i32,
+        is_connected: i32,
+    }
+
+    #[repr(C)]
+    struct IKsJackDescriptionVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        _release: *const c_void,
+        get_jack_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+        get_jack_description: unsafe extern "system" fn(*mut c_void, u32, *mut KsJackDescription) -> HRESULT,
+    }
+
+    unsafe {
+        let topology: IDeviceTopology = device.Activate(CLSCTX_ALL, None).ok()?;
+        let count = topology.GetConnectorCount().ok()?;
+        let mut saw_jack = false;
+        for index in 0..count {
+            let Ok(connector): windows::core::Result<IConnector> = topology.GetConnector(index) else {
+                continue;
+            };
+            if connector.IsConnected().ok().map(|b| b.as_bool()) != Some(true) {
+                continue;
+            }
+            let Ok(peer) = connector.GetConnectedTo() else {
+                continue;
+            };
+            let Ok(part) = peer.cast::<IPart>() else {
+                continue;
+            };
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            if part.Activate(CLSCTX_ALL.0, &IID_KS_JACK_DESCRIPTION, Some(&mut raw)).is_err()
+                || raw.is_null()
+            {
+                continue;
+            }
+            // Own the COM reference so it is always released when leaving this iteration.
+            let _guard = IUnknown::from_raw(raw);
+            let vtbl = *(raw as *const *const IKsJackDescriptionVtbl);
+            let mut jack_count = 0u32;
+            if ((*vtbl).get_jack_count)(raw, &mut jack_count).is_err() {
+                continue;
+            }
+            for j in 0..jack_count {
+                let mut desc = KsJackDescription::default();
+                if ((*vtbl).get_jack_description)(raw, j, &mut desc).is_ok() {
+                    saw_jack = true;
+                    if desc.is_connected != 0 {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        saw_jack.then_some(false)
+    }
+}
+
 #[cfg(test)]
 mod output_test {
     use super::*;
+
+    #[test]
+    fn picks_next_ready_cycle_device_and_skips_unavailable() {
+        // Normal cycle: 0 -> 1 -> 2 -> 0
+        assert_eq!(pick_next_cycle_index(3, Some(0), |_| true), Some(1));
+        assert_eq!(pick_next_cycle_index(3, Some(2), |_| true), Some(0));
+        // Skip unavailable middle device (index 1)
+        assert_eq!(pick_next_cycle_index(3, Some(0), |i| i != 1), Some(2));
+        // Wrap around past unavailable index 0 to index 1
+        assert_eq!(pick_next_cycle_index(3, Some(2), |i| i != 0), Some(1));
+        // Currently on an excluded device (current_idx = None): pick first ready
+        assert_eq!(pick_next_cycle_index(3, None, |i| i >= 1), Some(1));
+        // Only current device is ready: do not switch to an unavailable device
+        assert_eq!(pick_next_cycle_index(3, Some(0), |i| i == 0), None);
+        // Empty list
+        assert_eq!(pick_next_cycle_index(0, None, |_| true), None);
+    }
 
     #[test]
     #[ignore = "requires Windows with an active default shared-mode playback device"]
@@ -1019,19 +1168,21 @@ impl AudioManager {
         &self,
         tab: AudioTab,
         hidden_ids: &std::collections::HashSet<String>,
+        excluded_ids: &std::collections::HashSet<String>,
+        skip_unavailable: bool,
         sync_communications: bool,
         show_notice: bool,
     ) {
         let devices: Vec<AudioDevice> = self
             .devices_for(tab)
             .iter()
-            .filter(|d| !hidden_ids.contains(&d.id))
+            .filter(|d| !hidden_ids.contains(&d.id) && !excluded_ids.contains(&d.id))
             .cloned()
             .collect();
         if !devices.is_empty() {
             let _ = self.worker.commands.send(AudioCommand::Switch(DeviceSwitch {
                 tab,
-                target: SwitchTarget::Next(devices),
+                target: SwitchTarget::Next { devices, skip_unavailable },
                 sync_communications,
                 show_notice,
             }));

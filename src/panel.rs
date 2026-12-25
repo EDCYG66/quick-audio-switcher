@@ -72,7 +72,7 @@ const MIXER_HEADER_H: f32 = 36.0;
 const MIXER_ROW_H: f32 = 42.0;
 const MIXER_PADDING: f32 = 8.0;
 pub(crate) const MAX_MIXER_ROWS: usize = 4;
-const GENERAL_SETTINGS_H: f32 = 342.0;
+const GENERAL_SETTINGS_H: f32 = 388.0;
 const APPEARANCE_SETTINGS_H: f32 = 434.0;
 const ACRYLIC_TRANSPARENCY_ROW_H: f32 = 36.0;
 const HOTKEY_ROW_H: f32 = 40.0;
@@ -92,8 +92,8 @@ const ADD_DEVICE_BODY_H: f32 = 342.0;
 const BT_VISIBLE_ROWS: usize = 4;
 const BT_ROW_H: f32 = 54.0;
 const BT_ROW_GAP: f32 = 5.0;
-const DEVICE_POPUP_CARD_H: f32 = 326.0;
-const DEVICE_POPUP_MIN_PANEL_H: f32 = 350.0;
+const DEVICE_POPUP_CARD_H: f32 = 370.0;
+const DEVICE_POPUP_MIN_PANEL_H: f32 = 394.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
@@ -121,6 +121,7 @@ pub enum HitTarget {
     DevicePopupClose,
     DevicePopupHotkey(String),
     DevicePopupClearHotkey(String),
+    DevicePopupToggleCycle(String),
     DevicePopupSwitch(String),
     MuteButton,
     VolumeSlider,
@@ -141,6 +142,7 @@ pub enum HitTarget {
     MaterialPicker,
     MaterialChoice(BackgroundMaterial),
     SettingSyncComm,
+    SettingSkipUnavailable,
     SettingAutostart,
     SettingShowOsd,
     SettingShowVolumeOsd,
@@ -314,6 +316,7 @@ struct AnimState {
     accent_mode_pill_x: f32,
     /// Smooth toggle switch positions (0.0 = OFF, 1.0 = ON)
     toggle_sync_t: f32,
+    toggle_skip_unavail_t: f32,
     toggle_auto_t: f32,
     toggle_osd_t: f32,
     toggle_volume_osd_t: f32,
@@ -343,6 +346,7 @@ impl Default for AnimState {
             theme_pill_x: 0.0,
             accent_mode_pill_x: 0.0,
             toggle_sync_t: 1.0,
+            toggle_skip_unavail_t: 1.0,
             toggle_auto_t: 0.0,
             toggle_osd_t: 1.0,
             toggle_volume_osd_t: 1.0,
@@ -796,6 +800,7 @@ impl PanelView {
         self.anim.theme_pill_x = cfg.theme_mode.index() as f32;
         self.anim.accent_mode_pill_x = cfg.accent_color_mode.index() as f32;
         self.anim.toggle_sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
+        self.anim.toggle_skip_unavail_t = u8::from(cfg.skip_unavailable_in_cycle) as f32;
         self.anim.toggle_auto_t = if is_autostart_enabled() { 1.0 } else { 0.0 };
         self.anim.toggle_osd_t = if cfg.show_osd { 1.0 } else { 0.0 };
         self.anim.toggle_volume_osd_t = u8::from(cfg.show_volume_osd) as f32;
@@ -902,11 +907,13 @@ impl PanelView {
 
         if self.show_settings && self.settings_page == SettingsPage::General {
             let sync_t = if cfg.sync_communications { 1.0 } else { 0.0 };
+            let skip_unavail_t = u8::from(cfg.skip_unavailable_in_cycle) as f32;
             let auto_t = if is_autostart_enabled() { 1.0 } else { 0.0 };
             let osd_t = if cfg.show_osd { 1.0 } else { 0.0 };
             let volume_osd_t = u8::from(cfg.show_volume_osd) as f32;
             let pin_t = u8::from(cfg.pin_tray_icon) as f32;
             active |= exp_smooth(&mut self.anim.toggle_sync_t, sync_t, 20.0, dt, 0.004);
+            active |= exp_smooth(&mut self.anim.toggle_skip_unavail_t, skip_unavail_t, 20.0, dt, 0.004);
             active |= exp_smooth(&mut self.anim.toggle_auto_t, auto_t, 20.0, dt, 0.004);
             active |= exp_smooth(&mut self.anim.toggle_osd_t, osd_t, 20.0, dt, 0.004);
             active |= exp_smooth(&mut self.anim.toggle_volume_osd_t, volume_osd_t, 20.0, dt, 0.004);
@@ -2885,6 +2892,9 @@ impl PanelView {
                 if dev.is_default_comm {
                     tags.push("通信");
                 }
+                if !is_hidden && cfg.is_cycle_excluded(&dev.id) {
+                    tags.push("跳过轮换");
+                }
                 let sub_text = match (tags.is_empty(), dev.subtitle.is_empty()) {
                     (true, true) => String::new(),
                     (true, false) => dev.subtitle.clone(),
@@ -3496,6 +3506,21 @@ impl PanelView {
             "语音/会议软件跟随切换",
             self.anim.toggle_sync_t,
             HitTarget::SettingSyncComm,
+            b_hover,
+            b_text,
+            b_sub,
+        );
+        y += 46.0;
+
+        // Toggle 2: Skip unavailable endpoints in hotkey cycle
+        self.draw_toggle_row(
+            rt,
+            theme,
+            y,
+            "轮换时跳过不可用设备",
+            "自动跳过断开插孔或无法播放的端点",
+            self.anim.toggle_skip_unavail_t,
+            HitTarget::SettingSkipUnavailable,
             b_hover,
             b_text,
             b_sub,
@@ -4819,6 +4844,9 @@ impl PanelView {
             if cfg.is_hidden(&details.id) {
                 status_parts.push("已隐藏");
             }
+            if cfg.is_cycle_excluded(&details.id) {
+                status_parts.push("跳过轮换");
+            }
             let status_text = status_parts.join(" · ");
             let type_text = format!("{} · {}", details.kind.label(), tab_label);
             let vol_text = match details.volume_percent {
@@ -4865,7 +4893,7 @@ impl PanelView {
                 y += info_row_h;
             }
 
-            y += 7.0;
+            y += 6.0;
             rt.DrawLine(
                 D2D_POINT_2F { x: card.left + pad, y },
                 D2D_POINT_2F { x: card.right - pad, y },
@@ -4873,7 +4901,105 @@ impl PanelView {
                 1.0,
                 None,
             );
-            y += 8.0;
+            y += 6.0;
+
+            // 2.5 Participate in hotkey cycling toggle
+            let in_cycle = !cfg.is_cycle_excluded(&details.id);
+            let cycle_row = D2D_RECT_F {
+                left: card.left + pad - 4.0,
+                top: y,
+                right: card.right - pad + 4.0,
+                bottom: y + 36.0,
+            };
+            let cycle_target = HitTarget::DevicePopupToggleCycle(details.id.clone());
+            if self.hover_target == cycle_target {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: cycle_row,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    &b.hover,
+                );
+            }
+            self.hitboxes.push(HitBox {
+                rect: cycle_row,
+                target: cycle_target,
+            });
+            draw_text(
+                rt,
+                "参与快捷键轮换",
+                &self.font_title,
+                D2D_RECT_F {
+                    left: card.left + pad,
+                    top: y + 1.0,
+                    right: card.right - pad - 48.0,
+                    bottom: y + 19.0,
+                },
+                &b.text,
+            );
+            draw_text(
+                rt,
+                if in_cycle {
+                    "按轮换快捷键时会切到此设备"
+                } else {
+                    "轮换时自动跳过 · 仍可手动点选"
+                },
+                &self.font_sub,
+                D2D_RECT_F {
+                    left: card.left + pad,
+                    top: y + 19.0,
+                    right: card.right - pad - 48.0,
+                    bottom: y + 35.0,
+                },
+                &b.sub,
+            );
+            let sw = D2D_RECT_F {
+                left: card.right - pad - 40.0,
+                top: y + 8.0,
+                right: card.right - pad,
+                bottom: y + 28.0,
+            };
+            let t = if in_cycle { 1.0f32 } else { 0.0f32 };
+            let bg_col = lerp_color(self.theme.toggle_off_bg, self.theme.accent, t);
+            let bd_col = lerp_color(self.theme.toggle_off_border, self.theme.accent, t);
+            let kn_col = lerp_color(self.theme.toggle_off_border, self.theme.accent_text, t);
+            if let (Ok(b_bg), Ok(b_bd), Ok(b_kn)) = (
+                rt.CreateSolidColorBrush(&bg_col, None),
+                rt.CreateSolidColorBrush(&bd_col, None),
+                rt.CreateSolidColorBrush(&kn_col, None),
+            ) {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: sw, radiusX: 10.0, radiusY: 10.0 },
+                    &b_bg,
+                );
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: sw, radiusX: 10.0, radiusY: 10.0 },
+                    &b_bd,
+                    1.2,
+                    None,
+                );
+                let knob_x = (sw.left + 10.0) + t * 20.0;
+                let knob_r = 5.5 + 0.5 * t;
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: knob_x, y: (sw.top + sw.bottom) * 0.5 },
+                        radiusX: knob_r,
+                        radiusY: knob_r,
+                    },
+                    &b_kn,
+                );
+            }
+            y += 42.0;
+
+            rt.DrawLine(
+                D2D_POINT_2F { x: card.left + pad, y },
+                D2D_POINT_2F { x: card.right - pad, y },
+                &b.divider,
+                1.0,
+                None,
+            );
+            y += 7.0;
 
             // 3. Per-device quick-switch hotkey section
             let hotkey = cfg.device_hotkey(&details.id);

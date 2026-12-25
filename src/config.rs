@@ -304,6 +304,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
     pub fullscreen_hotkeys: bool,
+    /// Automatically skip endpoints reporting disconnected jacks or unavailable audio streams during hotkey cycling
+    pub skip_unavailable_in_cycle: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferred_update_tag: Option<String>,
     pub panel_size: Option<PanelSize>,
@@ -327,6 +329,9 @@ pub struct AppConfig {
     /// Per-device quick-switch global hotkeys (device endpoint ID -> HotkeySpec)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub device_hotkeys: BTreeMap<String, HotkeySpec>,
+    /// Device endpoint IDs kept visible in the panel but skipped during hotkey cycling
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub cycle_excluded_devices: HashSet<String>,
     /// Hidden device endpoint IDs
     pub hidden_devices: HashSet<String>,
 }
@@ -347,6 +352,7 @@ impl Default for AppConfig {
             auto_check_updates: false,
             auto_download_updates: false,
             fullscreen_hotkeys: false,
+            skip_unavailable_in_cycle: true,
             deferred_update_tag: None,
             panel_size: None,
             font_percent: 100,
@@ -369,6 +375,7 @@ impl Default for AppConfig {
             next_track_hotkey: HotkeySpec::none(),
             hotkey_blacklist: Vec::new(),
             device_hotkeys: BTreeMap::new(),
+            cycle_excluded_devices: HashSet::new(),
             hidden_devices: HashSet::new(),
         }
     }
@@ -499,6 +506,22 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(&path, json);
         }
+    }
+
+    pub fn is_cycle_excluded(&self, id: &str) -> bool {
+        self.cycle_excluded_devices.contains(id)
+    }
+
+    pub fn toggle_cycle_excluded(&mut self, id: &str) -> bool {
+        let now_excluded = if self.cycle_excluded_devices.contains(id) {
+            self.cycle_excluded_devices.remove(id);
+            false
+        } else {
+            self.cycle_excluded_devices.insert(id.to_string());
+            true
+        };
+        self.save();
+        now_excluded
     }
 
     pub fn is_hidden(&self, id: &str) -> bool {
@@ -645,6 +668,8 @@ mod tests {
         assert_eq!(legacy.custom_accent_rgb, 0x0078D4);
         assert!(legacy.tint_window_with_accent);
         assert_eq!(legacy.acrylic_transparency, 45);
+        assert!(legacy.skip_unavailable_in_cycle);
+        assert!(legacy.cycle_excluded_devices.is_empty());
         assert!(legacy.hotkey_blacklist.is_empty());
         assert!(!legacy.play_pause_hotkey.is_valid());
     }
